@@ -822,6 +822,18 @@ pub struct BoardOutline {
     pub thickness: f64,
 }
 
+/// Why no fabrication files can be made from a board, in plain words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotForFab(pub String);
+
+impl std::fmt::Display for NotForFab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotForFab {}
+
 // ============================================================================
 // Design Rules
 // ============================================================================
@@ -1598,7 +1610,55 @@ pub const PLANE_MAX_SIGNAL_SHARE: f64 = 0.03;
 /// pour nets together, for a split plane).
 pub const PLANE_MIN_COVERAGE: f64 = 0.6;
 
+/// KiCad's default distance between copper and the board's edge, mm.
+pub const DEFAULT_EDGE_CLEARANCE: f64 = 0.5;
+
+impl DesignRules {
+    /// Distance copper pours keep from the board's edge and its cutouts, mm: the
+    /// board's own [`edge_clearance`](Self::edge_clearance), or KiCad's default
+    /// when it has none.
+    pub fn pour_edge_distance(&self) -> f64 {
+        if self.edge_clearance > 0.0 {
+            self.edge_clearance
+        } else {
+            DEFAULT_EDGE_CLEARANCE
+        }
+    }
+}
+
 impl Pcb {
+    /// Can fabrication files be made from this board? Every writer of them asks
+    /// here first, so that all ways out refuse the same boards.
+    pub fn check_fab(&self) -> Result<(), NotForFab> {
+        if !self.trace_arcs.is_empty() {
+            let mut nets: Vec<&str> = self
+                .trace_arcs
+                .iter()
+                .map(|a| {
+                    self.nets
+                        .iter()
+                        .find(|n| n.id == a.net)
+                        .map_or(a.net.as_str(), |n| n.name.as_str())
+                })
+                .map(|name| if name.is_empty() { "no net" } else { name })
+                .collect();
+            nets.sort_unstable();
+            nets.dedup();
+            let more = match nets.len() {
+                0..=5 => String::new(),
+                n => format!(" and {} more", n - 5),
+            };
+            return Err(NotForFab(format!(
+                "this board has curved tracks, which vcad can't write to fabrication files or \
+                 check yet: {} curved pieces, on {}{more}. The files would be missing that copper. \
+                 Make the tracks straight, or export the board from KiCad",
+                self.trace_arcs.len(),
+                nets[..nets.len().min(5)].join(", "),
+            )));
+        }
+        Ok(())
+    }
+
     /// Copper layers of this board, front to back (the full stack when the
     /// stackup is empty).
     pub fn copper_stack(&self) -> Vec<PcbLayer> {
