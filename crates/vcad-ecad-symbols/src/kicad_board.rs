@@ -696,7 +696,7 @@ fn missing_inner_layers(src: &str, copper: &[PcbLayer]) -> Vec<String> {
 /// placed in board coordinates, so the router and DRC respect them - a
 /// Tag-Connect's no-via field between its pogo pins, for one. A back-side
 /// part's keepouts mirror and change layers with it, like its pads.
-fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer]) -> Vec<Keepout> {
+pub(crate) fn footprint_keepouts(src: &str, fp: &Footprint, copper: &[PcbLayer]) -> Vec<Keepout> {
     use crate::sexpr::parse_sexpr;
     let Ok((_, root)) = parse_sexpr(src) else {
         return vec![];
