@@ -7009,11 +7009,14 @@ mod ecad_wasm {
             .collect();
         files.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // A through-hole pad without a hole counts too, so that the drill writer
+        // sees it instead of the file being left out.
         let has_holes = !pcb.vias.is_empty()
             || pcb
                 .footprints
                 .iter()
-                .any(|fp| fp.pads.iter().any(|p| p.drill.is_some()));
+                .flat_map(|fp| &fp.pads)
+                .any(|p| p.drill.is_some() || p.pad_type != vcad_ir::ecad::PadType::SMD);
         if has_holes {
             for (name, content) in vcad_ecad_export::excellon::generate_drill_files(&pcb)
                 .map_err(|e| JsError::new(&e.to_string()))?
@@ -7052,6 +7055,26 @@ mod ecad_wasm {
         let pcb = vcad_ecad_symbols::parse_kicad_pcb(content)
             .map_err(|e| JsError::new(&e.to_string()))?;
         serde_wasm_bindgen::to_value(&pcb).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Parse a KiCad `.kicad_pcb` file, with what the import couldn't keep.
+    ///
+    /// # Arguments
+    /// * `content` - The `.kicad_pcb` file content as a string
+    ///
+    /// # Returns
+    /// `{ pcb, warnings }` as JsValue, or error. `parseKicadPcb` drops the warnings.
+    #[wasm_bindgen(js_name = parseKicadPcbWithWarnings)]
+    pub fn parse_kicad_pcb_with_warnings(content: &str) -> Result<JsValue, JsError> {
+        #[derive(serde::Serialize)]
+        struct Imported {
+            pcb: Pcb,
+            warnings: Vec<String>,
+        }
+        let (pcb, warnings) = vcad_ecad_symbols::parse_kicad_pcb_with_warnings(content)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        serde_wasm_bindgen::to_value(&Imported { pcb, warnings })
+            .map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// Parse an Eagle `.brd` (XML, Eagle 6+) board into a `Pcb`.
@@ -7125,6 +7148,8 @@ mod ecad_wasm {
     #[wasm_bindgen(js_name = exportKicadPcb)]
     pub fn export_kicad_pcb(pcb_json: &str) -> Result<String, JsError> {
         let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        pcb.check_holes()
+            .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(vcad_ecad_symbols::write_kicad_pcb(&pcb))
     }
 
@@ -7164,6 +7189,8 @@ mod ecad_wasm {
         let sheet: SchematicSheet =
             serde_json::from_str(sheet_json).map_err(|e| JsError::new(&e.to_string()))?;
         let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        pcb.check_holes()
+            .map_err(|e| JsError::new(&e.to_string()))?;
         let files = vcad_ecad_symbols::write_kicad_project(&sheet, &pcb, name);
         serde_wasm_bindgen::to_value(&files).map_err(|e| JsError::new(&e.to_string()))
     }
@@ -7224,6 +7251,76 @@ mod ecad_wasm {
     pub fn ecad_resolve_footprint(name: &str, pin_count: u32) -> Result<JsValue, JsError> {
         let resolution = vcad_ecad_symbols::footprint::resolve_footprint(name, pin_count);
         serde_wasm_bindgen::to_value(&resolution).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Turn a whole board between y up and y down: every y becomes
+    /// `about - y` (`vcad_ir::board_frame::flip_board_y`).
+    ///
+    /// # Returns
+    /// The turned `Pcb` as JSON.
+    #[wasm_bindgen(js_name = ecadFlipBoardY)]
+    pub fn ecad_flip_board_y(pcb_json: &str, about: f64) -> Result<String, JsError> {
+        let mut pcb: Pcb =
+            serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        vcad_ir::board_frame::flip_board_y(&mut pcb, about);
+        serde_json::to_string(&pcb).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Check the built-in footprints on a board stored with `y` ("up" or
+    /// "down") against the real parts
+    /// (`vcad_ecad_symbols::footprint_check::footprint_faults`).
+    ///
+    /// # Returns
+    /// JSON array of `{ ref, footprint, message, blocks }`; empty when all fit.
+    #[wasm_bindgen(js_name = ecadFootprintFaults)]
+    pub fn ecad_footprint_faults(pcb_json: &str, y: &str) -> Result<String, JsError> {
+        use vcad_ir::board_frame::BoardY;
+        let pcb: Pcb = serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let y = match y {
+            "up" => BoardY::Up,
+            "down" => BoardY::Down,
+            other => {
+                return Err(JsError::new(&format!(
+                    "y must be up or down, not {other:?}"
+                )))
+            }
+        };
+        let faults = vcad_ecad_symbols::footprint_check::footprint_faults(&pcb, y);
+        serde_json::to_string(&faults).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// Move a placed part: position, rotation and side
+    /// (`vcad_ecad_symbols::side::place_part`). A part that changes sides is
+    /// mirrored and changes layers as in KiCad.
+    ///
+    /// # Arguments
+    /// * `pcb_json` - JSON-serialized `Pcb` struct
+    /// * `reference` - Reference designator of the part
+    /// * `move_json` - `{ position?: {x, y}, rotation?, front? }`
+    ///
+    /// # Returns
+    /// `{ footprint, keepouts, change }`, `change` being `none`, `flipped` or
+    /// `repaired`.
+    #[wasm_bindgen(js_name = ecadPlacePart)]
+    pub fn ecad_place_part(
+        pcb_json: &str,
+        reference: &str,
+        move_json: &str,
+    ) -> Result<JsValue, JsError> {
+        use serde::Serialize;
+        use vcad_ecad_symbols::side::{place_part, Move};
+        let mut pcb: Pcb =
+            serde_json::from_str(pcb_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let to: Move = serde_json::from_str(move_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let change = place_part(&mut pcb, reference, to).map_err(|e| JsError::new(&e))?;
+        let footprint = pcb.footprints.iter().find(|f| f.reference == reference);
+        serde_json::json!({
+            "footprint": footprint,
+            "keepouts": pcb.keepouts,
+            "change": change,
+        })
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| JsError::new(&e.to_string()))
     }
 
     /// Compute ratsnest lines for unrouted net connections.

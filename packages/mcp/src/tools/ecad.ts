@@ -78,6 +78,8 @@ import {
   runFabPrep as kernelRunFabPrep,
   tryPcbPreviewMeshes,
   resolveFootprint,
+  placePart as kernelPlacePart,
+  type PlacedPart,
   generateNetlist,
   isEcadAvailable,
   routeAll,
@@ -135,6 +137,8 @@ import { findPartCandidate, partIdForNode, partIdForRoot } from "./part-ids.js";
 import { canonicalJson, diffParts, snapshotParts } from "./registry-dispatch.js";
 import { documentSolids, type DocumentSolid } from "./document-solids.js";
 import type { ToolResult } from "./tool-result.js";
+import { boardForExport, boardOriginProperties, markBoard } from "./board-y.js";
+import { DIODE_FIX, diodesOnBoard, diodesToPlace } from "./diode-polarity.js";
 
 /** Get PCB data from a document — checks PcbBoard nodes first, falls back to legacy doc.pcb */
 function getDocPcb(doc: Document): Pcb | null {
@@ -1010,7 +1014,13 @@ export const createSchematicSchema = {
               "Optional explicit pad geometry (footprint-local mm), an escape " +
               "hatch overriding the parametric footprint engine for parts it " +
               "doesn't cover. Each pad's `number` should match a pin number; " +
-              "net/layers are assigned automatically.",
+              "net/layers are assigned automatically. y points UP and rotation is " +
+              "counter-clockwise, seen from the front of the board. KiCad's y points " +
+              "down: change the sign of y when you copy pads from a .kicad_mod, or the " +
+              "part is mirrored. Example, a SOT-23 with pin 1 at the top left: " +
+              '[{"number":"1","shape":{"type":"Rect","width":1.3,"height":0.6},"position":{"x":-1,"y":0.95}}, ' +
+              '{"number":"2","shape":{"type":"Rect","width":1.3,"height":0.6},"position":{"x":-1,"y":-0.95}}, ' +
+              '{"number":"3","shape":{"type":"Rect","width":1.3,"height":0.6},"position":{"x":1,"y":0}}].',
             items: {
               type: "object" as const,
               properties: {
@@ -1024,7 +1034,7 @@ export const createSchematicSchema = {
                 },
                 position: {
                   type: "object" as const,
-                  description: "Footprint-local position {x, y} in mm",
+                  description: "Footprint-local position {x, y} in mm, y up",
                   properties: { x: { type: "number" as const }, y: { type: "number" as const } },
                 },
                 rotation: { type: "number" as const },
@@ -1489,6 +1499,7 @@ export const exportGerberSchema = {
         "waive the blind/buried via gate — see allow_blind_vias.",
     },
     allow_blind_vias: allowBlindViasProperty,
+    ...boardOriginProperties,
   },
   required: [],
 };
@@ -1499,6 +1510,7 @@ export const validateForFabSchema = {
   properties: {
     ...docInputProperties,
     allow_blind_vias: allowBlindViasProperty,
+    ...boardOriginProperties,
   },
   required: [],
 };
@@ -1620,6 +1632,7 @@ export const exportKicadSchema = {
         "Without it, the export writes nothing and names them. They may be the user's " +
         "own work, so ask the user first.",
     },
+    ...boardOriginProperties,
   },
   required: [],
 };
@@ -2597,6 +2610,42 @@ async function docFlatSchematic(doc: Document): Promise<FlatSheet | null> {
   return flattenSheet(sheet);
 }
 
+/**
+ * `boardForExport`, and a look at the diodes and LEDs, which needs the schematic.
+ * Every export goes through here.
+ */
+async function docBoardForExport(
+  doc: Document,
+  pcb: Pcb,
+  target: Parameters<typeof boardForExport>[1],
+  args: Record<string, unknown> = {},
+): ReturnType<typeof boardForExport> {
+  const board = await boardForExport(pcb, target, args);
+  if (!board.ok || !doc.schematic) return board;
+  let sheet: FlatSheet;
+  let derived: DerivedNets;
+  try {
+    sheet = await flattenSheet(doc.schematic);
+    derived = await deriveNets(sheet.sheet);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    const note = `The direction of diodes and LEDs was not checked: the schematic can't be read (${why}).`;
+    return { ok: true, value: { ...board.value, notes: [...board.value.notes, note] } };
+  }
+  const { netByPin } = derived;
+  const diodes = diodesOnBoard(sheet.sheet.components, pcb, (c, p) => netOfPin(netByPin, c, p));
+  if (diodes.reversed.length > 0) {
+    return { ok: false, message: `${diodes.reversed.join(". ")}. ${DIODE_FIX}, and route both nets again` };
+  }
+  return { ok: true, value: { ...board.value, notes: [...board.value.notes, ...diodes.notes] } };
+}
+
+/** A pin's net; without any connections in the schematic, the pin's name. */
+function netOfPin(netByPin: Map<string, string>, comp: SchematicComponent, pin: SchematicPin): string | undefined {
+  if (netByPin.size > 0) return netByPin.get(pinKey(comp.ref, pin.number));
+  return pin.name && pin.name !== "~" ? pin.name : undefined;
+}
+
 /** Nets that carry a power flag in a flattened sheet. */
 function flaggedNets(sheet: SchematicSheet): Set<string> {
   return new Set((sheet.power_flags ?? []).map((f) => f.net));
@@ -3253,6 +3302,72 @@ export async function placeComponents(args: Record<string, unknown>) {
         : resolveFootprint(c.footprintId, c.pins.length),
     ),
   );
+  // The middle pad has a number, as in KiCad; pin lists often call it "EP".
+  const middlePins = new Map<string, string>();
+  for (const [i, c] of components.entries()) {
+    const middle = resolutions[i]?.exposedPad;
+    if (middle === undefined || middle === "EP" || !c.pins.some((p) => p.number === "EP")) continue;
+    if (c.pins.some((p) => p.number === middle)) {
+      return ecadError(
+        `place_components REFUSED: ${c.ref} has a pin "EP" and a pin "${middle}", and both mean the middle ` +
+          `pad of ${c.footprintId}. Nothing was placed or changed. Keep one of them in the schematic.`,
+      );
+    }
+    middlePins.set(c.ref, middle);
+    warnings.push(`${c.ref}: pin EP connected to pad ${middle}, the middle pad`);
+  }
+  const pinForPad = (comp: SchematicComponent, pad: string): SchematicPin | undefined =>
+    comp.pins.find((p) => p.number === (middlePins.get(comp.ref) === pad ? "EP" : pad));
+  // A pin whose number is on no pad: its connection would be missing on the board.
+  const lost: string[] = [];
+  for (const [i, c] of components.entries()) {
+    const pads = c.pads && c.pads.length > 0 ? c.pads : resolutions[i]?.template?.pads;
+    if (!pads) continue; // generic pads, one per pin
+    const numbers = new Set(pads.map((p) => p.number));
+    const without = c.pins.filter(
+      (p) => !numbers.has(p.number === "EP" ? (middlePins.get(c.ref) ?? "EP") : p.number),
+    );
+    if (without.length === 0) continue;
+    const netOf = (p: SchematicPin): string | undefined => {
+      if (useConnectivity) return netByPin.get(pinKey(c.ref, p.number));
+      // Without connections, pins of the same name are joined.
+      const named = (o: SchematicComponent, q: SchematicPin) => q.name === p.name && !(o === c && q === p);
+      return p.name && p.name !== "~" && components.some((o) => o.pins.some((q) => named(o, q))) ? p.name : undefined;
+    };
+    const connected = without.filter((p) => netOf(p) !== undefined);
+    const free = without.filter((p) => netOf(p) === undefined);
+    if (connected.length > 0) {
+      const have = [...numbers].filter((n) => n !== "");
+      lost.push(
+        `${c.ref} (${c.footprintId}): ` +
+          connected.map((p) => `pin ${p.number} on net "${netOf(p)}"`).join(", ") +
+          `; the footprint has ${have.length > 0 ? `pads ${have.join(", ")}` : "no numbered pads"}.`,
+      );
+    }
+    if (free.length > 0) {
+      warnings.push(
+        `${c.ref}: no pad on ${c.footprintId} for pin ${free.map((p) => p.number).join(", ")}, not connected to anything`,
+      );
+    }
+  }
+  if (lost.length > 0) {
+    return ecadError(
+      `place_components REFUSED: connected pins have no pad on their footprint. ${lost.join(" ")} ` +
+        "Nothing was placed or changed. Give the pins the numbers of the pads they belong to, choose the " +
+        "footprint that fits the part, or give the part its own `pads`, one for each pin.",
+    );
+  }
+  const diodes = diodesToPlace(
+    components,
+    (i) => resolutions[i]?.template?.pads,
+    (c, p) => netOfPin(netByPin, c, p),
+  );
+  if (diodes.reversed.length > 0) {
+    return ecadError(
+      `place_components REFUSED: ${diodes.reversed.join(". ")}. Nothing was placed or changed. ${DIODE_FIX}.`,
+    );
+  }
+  warnings.push(...diodes.notes);
   const halfExtent = (shape: Pad["shape"]): number => {
     switch (shape.type) {
       case "Circle":
@@ -3299,7 +3414,7 @@ export async function placeComponents(args: Record<string, unknown>) {
   // > generic spread). Feeds cross-net clearance legalization. Net resolution
   // matches netIdForPin but is side-effect free (doesn't populate the net list).
   const padNetOf = (comp: SchematicComponent, padNumber: string): string | undefined => {
-    const pin = comp.pins.find((p) => p.number === padNumber);
+    const pin = pinForPad(comp, padNumber);
     if (!pin) return undefined;
     return useConnectivity
       ? netByPin.get(pinKey(comp.ref, pin.number))
@@ -3418,13 +3533,13 @@ export async function placeComponents(args: Record<string, unknown>) {
   const fallbackFootprints: Array<{ ref: string; footprint: string; reason: string }> = [];
 
   const applyNet = (comp: SchematicComponent, pad: Pad): Pad => {
-    const pin = comp.pins.find((p) => p.number === pad.number);
+    const pin = pinForPad(comp, pad.number);
     const netId = pin ? netIdForPin(comp, pin) : undefined;
     // Normalize copper/mask/paste layers by mounting tech, but honor a
     // deliberate no-paste choice on SMD pads (bare-copper spring-pin / test
     // pads like Tag-Connect) so they don't get a solder-stencil aperture.
     const layers: PcbLayer[] =
-      pad.padType === "THT"
+      pad.padType !== undefined && pad.padType !== "SMD" // a hole goes through both sides
         ? ["FCu", "BCu", "FMask", "BMask"]
         : (pad.layers?.includes("FPaste") ?? true)
           ? ["FCu", "FPaste", "FMask"]
@@ -3518,6 +3633,7 @@ export async function placeComponents(args: Record<string, unknown>) {
     vias: [],
     zones: [],
   };
+  markBoard(pcb, { origin: "vcad", laidOutIn: "mcp", y: "up" });
 
   // Create (or replace) the PcbBoard DAG node instead of legacy doc.pcb.
   // Re-running place_components on a session re-lays-out the same board
@@ -6270,7 +6386,10 @@ export async function exportGerber(args: Record<string, unknown>) {
     };
   }
 
-  const exported = await tryExportFabFiles(pcb);
+  const board = await docBoardForExport(doc, pcb, "up", args);
+  if (!board.ok) return ecadError(`export_gerber: no files were written: ${board.message}.`);
+  const notes = board.value.notes;
+  const exported = await tryExportFabFiles(board.value.pcb);
   if (!exported.ok) {
     return ecadError(`export_gerber: no files were written. ${exported.message}`);
   }
@@ -6307,6 +6426,7 @@ export async function exportGerber(args: Record<string, unknown>) {
               message: `Wrote ${files.length} fabrication files`,
               output_dir: dir,
               files: files.map((f) => ({ name: f.name, bytes: f.content.length })),
+              ...(notes.length > 0 ? { board_notes: notes } : {}),
             }),
           },
         ],
@@ -6321,7 +6441,7 @@ export async function exportGerber(args: Record<string, unknown>) {
     }
   }
 
-  return deliverFabFiles(files);
+  return deliverFabFiles(files, notes);
 }
 
 /**
@@ -6332,7 +6452,8 @@ export async function exportGerber(args: Record<string, unknown>) {
  * over the default cap, so it offloads by default — the whole point: the fab
  * files stop transiting model context and an order can reference them by id.
  */
-function deliverFabFiles(files: FabFile[]) {
+function deliverFabFiles(files: FabFile[], notes: string[]) {
+  const boardNotes = notes.length > 0 ? { board_notes: notes } : {};
   const total = bundleBytes(files);
   const cap = maxInlineArtifactBytes();
   const base = `Generated ${files.length} fabrication files`;
@@ -6347,6 +6468,7 @@ function deliverFabFiles(files: FabFile[]) {
             message: `${base}; returning contents inline`,
             bytes: total,
             files,
+            ...boardNotes,
           }),
         },
       ],
@@ -6362,6 +6484,7 @@ function deliverFabFiles(files: FabFile[]) {
           success: true,
           message: `${base}; ${total} bytes exceeds the ${cap}-byte inline limit — written to the artifact store`,
           bytes: total,
+          ...boardNotes,
           artifact_id: handle.artifact_id,
           artifact_url: handle.artifact_url,
           manifest: handle.manifest,
@@ -6487,10 +6610,12 @@ async function deliverKicadProject(
   overwrite: boolean,
   documentId: string | undefined,
   schematicNote?: string,
+  boardNotes: string[] = [],
 ) {
   const total = bundleBytes(files);
   const docField = {
     ...(schematicNote ? { schematic_note: schematicNote } : {}),
+    ...(boardNotes.length > 0 ? { board_notes: boardNotes } : {}),
     kicad_rules_note: kicadProjectRulesNote(name),
     ...(documentId ? { document_id: documentId } : {}),
   };
@@ -6700,22 +6825,38 @@ export async function exportKicad(args: Record<string, unknown>) {
           "Export the schematic alone as .kicad_sch.",
       );
     }
-    const checked = await writeCheckedSchematic(
-      flat,
-      (s) => exportKicadProject(s, pcb, name),
-      (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
-    );
+    const board = await docBoardForExport(doc, pcb, "down", args);
+    if (!board.ok) return ecadError(`export_kicad: no files were written: ${board.message}.`);
+    let checked;
+    try {
+      checked = await writeCheckedSchematic(
+        flat,
+        (s) => exportKicadProject(s, board.value.pcb, name),
+        (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
+      );
+    } catch (e) {
+      return ecadError(`export_kicad: no files were written: ${e instanceof Error ? e.message : String(e)}.`);
+    }
     if (!checked) {
       return ecadError("KiCad project export unavailable (kernel WASM not loaded or outdated)");
     }
     if (!checked.ok) return checked.error;
     const files = checked.value.map(([n, c]) => ({ name: n, content: c }));
-    return deliverKicadProject(files, name, outputDir, overwrite, documentId, checked.note);
+    return deliverKicadProject(
+      files,
+      name,
+      outputDir,
+      overwrite,
+      documentId,
+      checked.note,
+      board.value.notes,
+    );
   }
 
   let content: string | null;
   let format: "kicad_pcb" | "kicad_sch";
   let schematicNote: string | undefined;
+  let boardNotes: string[] = [];
 
   if (ext === "kicad_sch") {
     format = "kicad_sch";
@@ -6735,7 +6876,14 @@ export async function exportKicad(args: Record<string, unknown>) {
     if (!pcb) {
       return ecadError("Document has no PCB to export.");
     }
-    content = await exportKicadPcb(pcb);
+    const board = await docBoardForExport(doc, pcb, "down", args);
+    if (!board.ok) return ecadError(`export_kicad: no file was written: ${board.message}.`);
+    boardNotes = board.value.notes;
+    try {
+      content = await exportKicadPcb(board.value.pcb);
+    } catch (e) {
+      return ecadError(`export_kicad: no file was written: ${e instanceof Error ? e.message : String(e)}.`);
+    }
   } else {
     return ecadError(
       `Unsupported KiCad extension '.${ext ?? ""}'. Use .kicad_pcb (board) or .kicad_sch (schematic).`,
@@ -6750,6 +6898,7 @@ export async function exportKicad(args: Record<string, unknown>) {
   const notes = {
     ...(format === "kicad_pcb" ? { kicad_rules_note: kicadBoardRulesNote(filename) } : {}),
     ...(schematicNote ? { schematic_note: schematicNote } : {}),
+    ...(boardNotes.length > 0 ? { board_notes: boardNotes } : {}),
   };
 
   // Disk path: write to output_dir when provided and the host allows it.
@@ -6965,6 +7114,7 @@ export async function fabPrep(args: Record<string, unknown>) {
     pcb.rules = fixed.rules;
   }
 
+  const exportable = await docBoardForExport(ctx.doc, pcb, "up");
   const payload = {
     success: true,
     ...(dryRun ? { dry_run: true } : {}),
@@ -7001,7 +7151,9 @@ export async function fabPrep(args: Record<string, unknown>) {
     offenders: report.delta.offenders.slice(0, 25),
     offender_count: report.delta.offenders.length,
     next_action: report.converged
-      ? fabPrepNextStep(fixed, args.allow_blind_vias === true)
+      ? exportable.ok
+        ? fabPrepNextStep(fixed, args.allow_blind_vias === true)
+        : `DRC is clean, but export_gerber will still refuse this board: ${exportable.message}.`
       : "resolve the offenders above (fix_drc / route_nets / set_placement), then re-run fab_prep",
     ...docResultPayload(ctx),
   };
@@ -7110,9 +7262,15 @@ export async function validateForFab(args: Record<string, unknown>) {
 
   // 3. Gerber-exportability — actually attempt serialization; on failure report
   //    the exact field if the serde error names one.
-  const gerber = await tryExportFabFiles(pcb);
+  const board = await docBoardForExport(ctx.doc, pcb, "up", args);
+  const gerber = await tryExportFabFiles(board.ok ? board.value.pcb : pcb);
   let gerberPayload: Record<string, unknown>;
-  if (gerber.ok) {
+  // A board the kernel can't read is named by its field below.
+  const unreadable = !gerber.ok && gerber.reason === "error" && isParseError(gerber.message);
+  if (!board.ok && !unreadable) {
+    gerberPayload = { ok: false, reason: board.message };
+    blockers.push(`Gerber and KiCad export: ${board.message}.`);
+  } else if (gerber.ok) {
     gerberPayload = { ok: true, files: gerber.value.length };
   } else if (gerber.reason === "error") {
     const field = extractSerdeField(gerber.message);
@@ -9049,7 +9207,15 @@ interface FootprintFamily {
   pitch_mm: string;
   example: string;
   example_pins: number;
+  /** The built-in pads aren't checked against a drawing, so exports refuse them. */
+  needs_own_pads?: true;
 }
+
+const OWN_PADS_NOTE =
+  "needs_own_pads: these families place and route, but export_kicad and export_gerber refuse their " +
+  "built-in pads, because they aren't checked against a package drawing. Give the part's own `pads` in " +
+  "create_schematic, from its datasheet. For ICs use the full KiCad name with body size and pitch, as in " +
+  "the examples; short names are refused too when they fit several parts.";
 
 /**
  * Discovery catalog mirroring the parametric footprint engine
@@ -9063,34 +9229,36 @@ const FOOTPRINT_FAMILIES: FootprintFamily[] = [
   { family: "SOT-23", label: "Small-outline transistor", aliases: ["SOT-23", "SOT-23-3", "SOT-23-5", "SOT-23-6", "SOT-23-8", "TSOT-23"], kind: "transistor", pins: "3, 5, 6, 8", pitch_mm: "0.95", example: "SOT-23", example_pins: 3 },
   { family: "SOT-223", label: "SOT-223 power package (tab)", aliases: ["SOT-223", "SOT-223-3", "SOT-223-5"], kind: "power", pins: "4, 5, 8", pitch_mm: "2.3", example: "SOT-223", example_pins: 4 },
   { family: "SC-70", label: "SC-70 / SOT-353 / SOT-363", aliases: ["SC-70", "SC-70-5", "SOT-353", "SOT-363"], kind: "transistor", pins: "3, 5, 6", pitch_mm: "0.65", example: "SC-70-5", example_pins: 5 },
-  { family: "SOT-89", label: "SOT-89 power transistor", aliases: ["SOT-89"], kind: "power", pins: "3", pitch_mm: "1.5", example: "SOT-89", example_pins: 3 },
+  { family: "SOT-89", label: "SOT-89 power transistor", aliases: ["SOT-89"], kind: "power", pins: "3", pitch_mm: "1.5", example: "SOT-89", example_pins: 3, needs_own_pads: true },
   { family: "SOD", label: "Small-outline diode", aliases: ["SOD-123", "SOD-323", "SOD-523", "SOD-882"], kind: "diode", pins: "2", pitch_mm: "n/a", example: "SOD-123", example_pins: 2 },
   { family: "DO-214", label: "DO-214 SMD diode (SMA/SMB/SMC)", aliases: ["D_SMA", "D_SMB", "D_SMC", "DO-214AC", "DO-214AA", "DO-214AB", "SMA", "SMB", "SMC"], kind: "diode", pins: "2", pitch_mm: "n/a", example: "D_SMA", example_pins: 2 },
-  { family: "QFN", label: "Quad flat no-lead (thermal pad)", aliases: ["QFN", "VQFN", "UQFN", "WQFN", "TQFN", "DHVQFN"], kind: "ic", pins: "multiple of 4", pitch_mm: "0.4–0.5", example: "QFN-16", example_pins: 16 },
-  { family: "DFN", label: "Dual flat no-lead / SON", aliases: ["DFN", "SON", "WSON"], kind: "ic", pins: "even", pitch_mm: "0.4–0.5", example: "DFN-8", example_pins: 8 },
-  { family: "QFP", label: "Quad flat package (LQFP/TQFP/PQFP)", aliases: ["QFP", "LQFP", "TQFP", "PQFP", "CQFP"], kind: "ic", pins: "multiple of 4, ≥8", pitch_mm: "0.4–0.8", example: "LQFP-48", example_pins: 48 },
+  { family: "QFN", label: "Quad flat no-lead (thermal pad)", aliases: ["QFN", "VQFN", "UQFN", "WQFN", "TQFN", "DHVQFN"], kind: "ic", pins: "multiple of 4", pitch_mm: "0.4–0.5", example: "QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm", example_pins: 16 },
+  { family: "DFN", label: "Dual flat no-lead / SON", aliases: ["DFN", "SON", "WSON"], kind: "ic", pins: "even", pitch_mm: "0.4–0.5", example: "DFN-8-1EP_3x3mm_P0.65mm_EP1.7x2.05mm", example_pins: 8 },
+  { family: "QFP", label: "Quad flat package (LQFP/TQFP/PQFP)", aliases: ["QFP", "LQFP", "TQFP", "PQFP", "CQFP"], kind: "ic", pins: "multiple of 4, ≥8", pitch_mm: "0.4–0.8", example: "LQFP-48_7x7mm_P0.5mm", example_pins: 48 },
   { family: "SOIC", label: "Small-outline IC (SO/SOP)", aliases: ["SOIC", "SO", "SOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "1.27", example: "SOIC-8", example_pins: 8 },
-  { family: "SSOP", label: "Shrink small-outline (QSOP)", aliases: ["SSOP", "QSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.635–0.65", example: "SSOP-16", example_pins: 16 },
+  { family: "SSOP", label: "Shrink small-outline (QSOP)", aliases: ["SSOP", "QSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.635–0.65", example: "SSOP-16_5.3x6.2mm_P0.65mm", example_pins: 16 },
   { family: "TSSOP", label: "Thin shrink small-outline", aliases: ["TSSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.65", example: "TSSOP-20", example_pins: 20 },
   { family: "HTSSOP", label: "TSSOP with exposed thermal pad (PowerPad)", aliases: ["HTSSOP", "PowerPad", "PowerPAD", "TSSOP-EP", "HTSSOP-16", "PWP"], kind: "ic", pins: "even, ≥4 (+EP)", pitch_mm: "0.65", example: "HTSSOP-16-1EP_4.4x5mm_P0.65mm_EP3.4x5mm", example_pins: 16 },
   { family: "MSOP", label: "Mini small-outline", aliases: ["MSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.65", example: "MSOP-8", example_pins: 8 },
   { family: "VSSOP", label: "Very-thin shrink small-outline", aliases: ["VSSOP"], kind: "ic", pins: "even, ≥4", pitch_mm: "0.5", example: "VSSOP-8", example_pins: 8 },
   { family: "DIP", label: "Dual in-line (through-hole)", aliases: ["DIP", "PDIP"], kind: "ic", pins: "even, ≥4", pitch_mm: "2.54", example: "DIP-8", example_pins: 8 },
   { family: "DPAK", label: "DPAK / TO-252 power tab", aliases: ["DPAK", "TO-252"], kind: "power", pins: "2, 3", pitch_mm: "2.28", example: "TO-252", example_pins: 3 },
-  { family: "D2PAK", label: "D2PAK / TO-263 power tab", aliases: ["D2PAK", "DDPAK", "TO-263"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-263", example_pins: 3 },
-  { family: "TO-220", label: "TO-220 / TO-247 (through-hole)", aliases: ["TO-220", "TO-247"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-220", example_pins: 3 },
+  { family: "D2PAK", label: "D2PAK / TO-263 power tab", aliases: ["D2PAK", "DDPAK", "TO-263"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-263", example_pins: 3, needs_own_pads: true },
+  { family: "TOLL", label: "TOLL / HSOF-8 power MOSFET. Pads: 1 gate, 2 source, 3 drain, as in KiCad, not as in the datasheet (there 1 gate, 2–8 source, tab drain)", aliases: ["TOLL", "HSOF-8"], kind: "power", pins: "3", pitch_mm: "1.2", example: "Infineon_PG-HSOF-8-1_TOLL", example_pins: 3 },
+  { family: "TO-220", label: "TO-220 / TO-247 (through-hole)", aliases: ["TO-220", "TO-247"], kind: "power", pins: "2, 3", pitch_mm: "2.54", example: "TO-220", example_pins: 3, needs_own_pads: true },
   { family: "PinHeader", label: "Pin header / socket (RxC grid)", aliases: ["PinHeader", "PinSocket", "Socket_Strip", "IDC-Header"], kind: "connector", pins: "rows × cols", pitch_mm: "2.54 (default)", example: "PinHeader_2x05_P2.54mm", example_pins: 10 },
-  { family: "ScrewTerminal", label: "Screw terminal block", aliases: ["TerminalBlock", "Screw_Terminal"], kind: "connector", pins: "positions", pitch_mm: "5.08 (default)", example: "TerminalBlock_1x02_P5.08mm", example_pins: 2 },
+  { family: "ScrewTerminal", label: "Screw terminal block", aliases: ["TerminalBlock", "Screw_Terminal"], kind: "connector", pins: "positions", pitch_mm: "5.08 (default)", example: "TerminalBlock_1x02_P5.08mm", example_pins: 2, needs_own_pads: true },
   { family: "Electrolytic", label: "Radial electrolytic capacitor", aliases: ["CP_Radial", "C_Radial"], kind: "passive", pins: "2", pitch_mm: "2.0–5.0", example: "CP_Radial_D6.3mm_P2.50mm", example_pins: 2 },
-  { family: "JST-PH", label: "JST PH wire-to-board (2.0mm THT)", aliases: ["JST_PH", "JST-PH"], kind: "connector", pins: "2+", pitch_mm: "2.0", example: "JST_PH_2", example_pins: 2 },
-  { family: "JST-XH", label: "JST XH wire-to-board (2.5mm THT)", aliases: ["JST_XH", "JST-XH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_XH_3", example_pins: 3 },
-  { family: "JST-EH", label: "JST EH wire-to-board (2.5mm THT)", aliases: ["JST_EH", "JST-EH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_EH_2", example_pins: 2 },
-  { family: "JST-SH", label: "JST SH wire-to-board (1.0mm SMD)", aliases: ["JST_SH", "JST-SH"], kind: "connector", pins: "2+", pitch_mm: "1.0", example: "JST_SH_4", example_pins: 4 },
-  { family: "JST-GH", label: "JST GH wire-to-board (1.25mm SMD)", aliases: ["JST_GH", "JST-GH"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "JST_GH_4", example_pins: 4 },
-  { family: "Molex-PicoBlade", label: "Molex Pico-Blade (1.25mm SMD)", aliases: ["PicoBlade", "Pico-Blade", "53048", "53261"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "Molex_PicoBlade_1x04_P1.25mm", example_pins: 4 },
-  { family: "Tag-Connect", label: "Tag-Connect spring-pin programming pads", aliases: ["Tag-Connect", "TagConnect", "TC2030", "TC2050"], kind: "connector", pins: "6 (TC2030), 10 (TC2050)", pitch_mm: "1.27", example: "TC2030", example_pins: 6 },
-  { family: "USB-C", label: "USB-C receptacle (simplified; 16-pin USB 2.0 subset or full 24)", aliases: ["USB_C", "USB-C", "Type-C", "TypeC", "USB-C-16"], kind: "connector", pins: "up to 24 (+4 shield posts)", pitch_mm: "0.5–1.0", example: "USB-C", example_pins: 24 },
-  { family: "USB-Micro-B", label: "USB micro-B receptacle (5 contacts + shield posts)", aliases: ["USB_Micro-B", "USB-Micro", "USB Micro", "MicroUSB", "Micro_USB", "Micro-B"], kind: "connector", pins: "5 (+4 shield posts)", pitch_mm: "0.65", example: "USB_Micro-B_Molex-105017-0001", example_pins: 5 },
+  { family: "JST-PH", label: "JST PH wire-to-board (2.0mm THT)", aliases: ["JST_PH", "JST-PH"], kind: "connector", pins: "2+", pitch_mm: "2.0", example: "JST_PH_B4B-PH-K_1x04_P2.00mm_Vertical", example_pins: 4 },
+  { family: "JST-XH", label: "JST XH wire-to-board (2.5mm THT)", aliases: ["JST_XH", "JST-XH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical", example_pins: 2 },
+  { family: "JST-EH", label: "JST EH wire-to-board (2.5mm THT)", aliases: ["JST_EH", "JST-EH"], kind: "connector", pins: "2+", pitch_mm: "2.5", example: "JST_EH_2", example_pins: 2, needs_own_pads: true },
+  { family: "JST-SH", label: "JST SH wire-to-board (1.0mm SMD)", aliases: ["JST_SH", "JST-SH"], kind: "connector", pins: "2+", pitch_mm: "1.0", example: "JST_SH_4", example_pins: 4, needs_own_pads: true },
+  { family: "JST-GH", label: "JST GH wire-to-board (1.25mm SMD)", aliases: ["JST_GH", "JST-GH"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "JST_GH_4", example_pins: 4, needs_own_pads: true },
+  { family: "Molex-PicoBlade", label: "Molex Pico-Blade (1.25mm SMD)", aliases: ["PicoBlade", "Pico-Blade", "53048", "53261"], kind: "connector", pins: "2+", pitch_mm: "1.25", example: "Molex_PicoBlade_1x04_P1.25mm", example_pins: 4, needs_own_pads: true },
+  { family: "Tag-Connect", label: "Tag-Connect spring-pin programming pads", aliases: ["Tag-Connect", "TagConnect", "TC2030", "TC2050"], kind: "connector", pins: "6 (TC2030), 10 (TC2050)", pitch_mm: "1.27", example: "TC2030", example_pins: 6, needs_own_pads: true },
+  { family: "USB-C", label: "USB-C receptacle (simplified; 16-pin USB 2.0 subset or full 24)", aliases: ["USB_C", "USB-C", "Type-C", "TypeC", "USB-C-16"], kind: "connector", pins: "up to 24 (+4 shield posts)", pitch_mm: "0.5–1.0", example: "USB-C", example_pins: 24, needs_own_pads: true },
+  { family: "USB4105", label: "USB-C 2.0 receptacle, GCT USB4105 (16 contacts A1-B12, shell SH)", aliases: ["USB4105"], kind: "connector", pins: "17", pitch_mm: "0.5", example: "USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal", example_pins: 17 },
+  { family: "USB-Micro-B", label: "USB micro-B receptacle (5 contacts + shield posts)", aliases: ["USB_Micro-B", "USB-Micro", "USB Micro", "MicroUSB", "Micro_USB", "Micro-B"], kind: "connector", pins: "5 (+4 shield posts)", pitch_mm: "0.65", example: "USB_Micro-B_Molex-105017-0001", example_pins: 5, needs_own_pads: true },
   { family: "Crystal", label: "SMD crystal (2-pad 5032/6035/7050, 4-pad 3225/2520/2016/1612)", aliases: ["Crystal", "Crystal_SMD", "3225", "2520", "2016", "1612", "5032", "6035", "7050", "XTAL"], kind: "passive", pins: "2 or 4", pitch_mm: "n/a", example: "Crystal_SMD_3225-4Pin_3.2x2.5mm", example_pins: 4 },
 ];
 
@@ -9142,6 +9310,8 @@ export function listFootprints(args: Record<string, unknown>) {
     pins: f.pins,
     pitch_mm: f.pitch_mm,
     example: f.example,
+    example_pins: f.example_pins,
+    ...(f.needs_own_pads ? { needs_own_pads: true } : {}),
   }));
   return {
     content: [
@@ -9151,6 +9321,7 @@ export function listFootprints(args: Record<string, unknown>) {
           success: true,
           count: families.length,
           ...(kind ? { kind } : {}),
+          note: OWN_PADS_NOTE,
           families,
         }),
       },
@@ -9193,13 +9364,14 @@ export function searchFootprints(args: Record<string, unknown>) {
       pins: r.f.pins,
       pitch_mm: r.f.pitch_mm,
       example: r.f.example,
+      ...(r.f.needs_own_pads ? { needs_own_pads: true } : {}),
       score: Math.round(r.score * 100) / 100,
     }));
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ success: true, query, count: ranked.length, matches: ranked }),
+        text: JSON.stringify({ success: true, query, count: ranked.length, note: OWN_PADS_NOTE, matches: ranked }),
       },
     ],
   };
@@ -9360,21 +9532,19 @@ function localCourtyardAabb(
 }
 
 /** Map a footprint-local point into the board frame: rotate CCW by `rotDeg`
- *  about the origin, then translate to `origin`. Back-side mirrors local X
- *  first (KiCad convention) so a flipped connector lands correctly. */
+ *  about the origin, then translate to `origin`. Pads of a part on the back are
+ *  stored mirrored, so both sides project alike. */
 function toBoardFrame(
   local: Vec2,
   origin: Vec2,
   rotDeg: number,
-  front: boolean,
 ): Vec2 {
   const theta = (rotDeg * Math.PI) / 180;
   const cos = Math.cos(theta);
   const sin = Math.sin(theta);
-  const lx = front ? local.x : -local.x;
   return {
-    x: round3(origin.x + lx * cos - local.y * sin),
-    y: round3(origin.y + lx * sin + local.y * cos),
+    x: round3(origin.x + local.x * cos - local.y * sin),
+    y: round3(origin.y + local.x * sin + local.y * cos),
   };
 }
 
@@ -9384,7 +9554,6 @@ function boardCourtyardAabb(
   local: { min: Vec2; max: Vec2 } | null,
   origin: Vec2,
   rotDeg: number,
-  front: boolean,
 ): { min: Vec2; max: Vec2 } | null {
   if (!local) return null;
   const corners: Vec2[] = [
@@ -9392,7 +9561,7 @@ function boardCourtyardAabb(
     { x: local.max.x, y: local.min.y },
     { x: local.max.x, y: local.max.y },
     { x: local.min.x, y: local.max.y },
-  ].map((c) => toBoardFrame(c, origin, rotDeg, front));
+  ].map((c) => toBoardFrame(c, origin, rotDeg));
   return {
     min: { x: Math.min(...corners.map((c) => c.x)), y: Math.min(...corners.map((c) => c.y)) },
     max: { x: Math.max(...corners.map((c) => c.x)), y: Math.max(...corners.map((c) => c.y)) },
@@ -9450,7 +9619,33 @@ export const getFootprintSchema = {
 const ROTATION_CONVENTION =
   "Rotation is in degrees, counter-clockwise about the footprint origin. " +
   "board = origin + R(rotation)·(localX, localY), where " +
-  "R(θ) = [[cosθ, -sinθ], [sinθ, cosθ]]. Back-side placements mirror local X first.";
+  "R(θ) = [[cosθ, -sinθ], [sinθ, cosθ]]. A part on the back is mirrored in local Y, as in KiCad; the local " +
+  "coordinates given here are already mirrored.";
+
+/** A template as it would be on the back of a two-layer board. */
+function onTheBack(template: Pick<Footprint, "pads" | "graphics">, name: string) {
+  const footprint: Footprint = {
+    ref: "?",
+    value: "",
+    footprintName: name,
+    position: { x: 0, y: 0 },
+    rotation: 0,
+    front: true,
+    pads: template.pads,
+    graphics: template.graphics,
+  };
+  const board: Pcb = {
+    outline: { vertices: [], thickness: 1.6 },
+    stackup: { layers: [{ layer: "FCu" }, { layer: "BCu" }] },
+    nets: [],
+    rules: defaultDesignRules(),
+    footprints: [footprint],
+    traces: [],
+    vias: [],
+    zones: [],
+  };
+  return kernelPlacePart(board, "?", { front: false });
+}
 
 /**
  * Introspect a footprint's land pattern in BOTH the footprint-local frame and
@@ -9493,7 +9688,7 @@ export async function getFootprint(args: Record<string, unknown>) {
     const localCy = localCourtyardAabb(fp.pads, fp.graphics);
     const pads = fp.pads.map((pad) => {
       const local = { x: round3(pad.position.x), y: round3(pad.position.y) };
-      const board = toBoardFrame(pad.position, origin, rotation, front);
+      const board = toBoardFrame(pad.position, origin, rotation);
       const copper = pad.layers.filter((l) => /Cu$/.test(l));
       return {
         pin: pad.number,
@@ -9526,7 +9721,7 @@ export async function getFootprint(args: Record<string, unknown>) {
             },
             courtyard: {
               local: localCy,
-              board: boardCourtyardAabb(localCy, origin, rotation, front),
+              board: boardCourtyardAabb(localCy, origin, rotation),
             },
             count: pads.length,
             pads,
@@ -9548,14 +9743,20 @@ export async function getFootprint(args: Record<string, unknown>) {
         `could not resolve footprint '${fpArg}' (kernel unavailable, or no pins to synthesize from — pass \`pins\`)`,
     );
   }
-  const template = resolution.template;
+  let template: Pick<Footprint, "pads"> & Pick<typeof resolution.template, "graphics" | "name"> =
+    resolution.template;
   const at = (args.at as Vec2 | undefined) ?? { x: 0, y: 0 };
   const rotation = typeof args.rotation === "number" ? (args.rotation as number) : 0;
   const front = args.side !== "back";
+  if (!front) {
+    const back = await onTheBack(resolution.template, fpArg!);
+    if (!back.ok) return ecadError(`get_footprint: ${back.message}; nothing was resolved`);
+    template = { ...template, pads: back.value.footprint.pads, graphics: back.value.footprint.graphics ?? [] };
+  }
   const localCy = localCourtyardAabb(template.pads, template.graphics);
   const pads = template.pads.map((pad) => {
     const local = { x: round3(pad.position.x), y: round3(pad.position.y) };
-    const board = toBoardFrame(pad.position, at, rotation, front);
+    const board = toBoardFrame(pad.position, at, rotation);
     const copper = pad.layers.filter((l) => /Cu$/.test(l));
     return {
       pin: pad.number,
@@ -9589,7 +9790,7 @@ export async function getFootprint(args: Record<string, unknown>) {
           },
           courtyard: {
             local: localCy,
-            board: boardCourtyardAabb(localCy, at, rotation, front),
+            board: boardCourtyardAabb(localCy, at, rotation),
           },
           count: pads.length,
           pads,
@@ -9607,6 +9808,7 @@ export const describePcbSchema = {
   type: "object" as const,
   properties: {
     ...docInputProperties,
+    ...boardOriginProperties,
   },
   required: ["document_id"],
 };
@@ -9811,10 +10013,16 @@ export async function describePcb(args: Record<string, unknown>) {
   let renderable: boolean | null = null;
   let previewMeshCount = 0;
   if (wasmAvailable) {
-    const fab = await tryExportFabFiles(pcb);
-    gerberExportable = fab.ok && fab.value.length > 0;
-    if (fab.ok) gerberFileCount = fab.value.length;
-    else gerberError = fab.message;
+    const board = await docBoardForExport(ctx.doc, pcb, "up", args);
+    if (board.ok) {
+      const fab = await tryExportFabFiles(board.value.pcb);
+      gerberExportable = fab.ok && fab.value.length > 0;
+      if (fab.ok) gerberFileCount = fab.value.length;
+      else gerberError = fab.message;
+    } else {
+      gerberExportable = false;
+      gerberError = board.message;
+    }
     const meshes = await pcbPreviewMeshes(pcb);
     renderable = meshes.length > 0;
     previewMeshCount = meshes.length;
@@ -10196,7 +10404,7 @@ export const setPlacementSchema = {
           rotation: { type: "number" as const, description: "Absolute rotation, degrees CCW" },
           side: {
             type: "string" as const,
-            description: "'top' (default) or 'bottom' — 'bottom' mirrors the footprint to the back copper",
+            description: "'top' or 'bottom'; omit to keep the side. 'bottom' mirrors the part and moves its pads and drawings to the back layers, as in KiCad",
           },
         },
         required: ["ref"],
@@ -10241,8 +10449,72 @@ export async function setPlacement(args: Record<string, unknown>) {
   const moved: string[] = [];
   const rotated: string[] = [];
   const flipped: string[] = [];
+  const repaired: string[] = [];
   const unknownRefs: string[] = [];
   const warnings: string[] = [];
+
+  // The kernel moves a part to the other side, and takes along the keepouts
+  // that come with its library footprint. Ask for all of it before anything is
+  // touched, so a call that can't be done leaves the board as it was.
+  const placed = new Map<Record<string, unknown>, PlacedPart>();
+  const work: Pcb = { ...pcb, footprints: [...pcb.footprints] };
+  let sidesNamed = 0;
+  for (const p of placements) {
+    const i = work.footprints.findIndex((f) => f.ref === String(p.ref ?? ""));
+    if (i < 0) continue;
+    const fp = work.footprints[i];
+    const side = p.side != null ? String(p.side).toLowerCase() : undefined;
+    const front = side === "top" ? true : side === "bottom" ? false : undefined;
+    if (front !== undefined) sidesNamed++;
+    const ownKeepouts = (work.keepouts?.length ?? 0) > 0 && fp.properties?.kicad_mod !== undefined;
+    if (front === undefined && !ownKeepouts) continue;
+    const result = await kernelPlacePart(work, fp.ref, {
+      ...(typeof p.x === "number" && typeof p.y === "number"
+        ? { position: { x: round3(p.x), y: round3(p.y) } }
+        : {}),
+      ...(typeof p.rotation === "number" ? { rotation: p.rotation } : {}),
+      ...(front !== undefined ? { front } : {}),
+    });
+    if (result.ok) {
+      placed.set(p, result.value);
+      work.footprints[i] = result.value.footprint;
+      work.keepouts = result.value.keepouts;
+    } else if (result.reason === "error" || front === false || (front && fp.front === false)) {
+      return fail(
+        `${fp.ref} can't be put on the ${front === false ? "bottom" : "top"}: ${result.message}. ` +
+          "Nothing was changed.",
+      );
+    }
+  }
+
+  // Other keepouts have no owner on record. Name a part that sits on one.
+  const onKeepout = (fp: Footprint): boolean => {
+    if (fp.properties?.kicad_mod !== undefined) return false;
+    const box = boardCourtyardAabb(
+      localCourtyardAabb(fp.pads, fp.graphics ?? []),
+      fp.position,
+      fp.rotation ?? 0,
+    );
+    return (pcb.keepouts ?? []).some(
+      (k) =>
+        pointInPolygon(fp.position, k.outline) ||
+        (box !== null &&
+          k.outline.some(
+            (v) => v.x >= box.min.x && v.x <= box.max.x && v.y >= box.min.y && v.y <= box.max.y,
+          )),
+    );
+  };
+  const leftKeepout = placements
+    .map((p) => byRef.get(String(p.ref ?? "")))
+    .filter((fp): fp is Footprint => fp !== undefined && onKeepout(fp))
+    .map((fp) => fp.ref);
+  if (leftKeepout.length > 0) {
+    warnings.push(
+      `${[...new Set(leftKeepout)].join(", ")}: there is a keepout area where this part was. The board ` +
+        "doesn't record whether it belongs to the part, so it stayed in place.",
+    );
+  }
+  if (placed.size > 0 && work.keepouts) pcb.keepouts = work.keepouts;
 
   for (const p of placements) {
     const ref = String(p.ref ?? "");
@@ -10277,10 +10549,13 @@ export async function setPlacement(args: Record<string, unknown>) {
     }
     const side = p.side != null ? String(p.side).toLowerCase() : undefined;
     if (side === "bottom" || side === "top") {
-      const front = side === "top";
-      if (fp.front !== front) {
-        fp.front = front;
-        flipped.push(ref);
+      const part = placed.get(p);
+      if (part && part.change !== "none") {
+        fp.pads = part.footprint.pads;
+        if (part.footprint.graphics) fp.graphics = part.footprint.graphics;
+        if (part.footprint.properties) fp.properties = part.footprint.properties;
+        fp.front = part.footprint.front;
+        (part.change === "repaired" ? repaired : flipped).push(ref);
       }
     } else if (side != null) {
       warnings.push(`${ref}: side "${String(p.side)}" — use 'top' or 'bottom'`);
@@ -10304,7 +10579,14 @@ export async function setPlacement(args: Record<string, unknown>) {
         `refs come from the schematic via place_components`,
     );
   }
-  if (moved.length === 0 && rotated.length === 0 && flipped.length === 0) {
+  if (repaired.length > 0) {
+    warnings.push(
+      `${repaired.join(", ")}: the pads were on the other side than the part; both now agree. ` +
+        "Route its connections again and re-run run_drc.",
+    );
+  }
+  // Naming the side a part is already on is a valid, empty change.
+  if (moved.length + rotated.length + flipped.length + repaired.length + sidesNamed === 0) {
     return fail(
       `no footprints updated${unknownRefs.length ? ` — all refs unknown: ${unknownRefs.join(", ")}` : ""}`,
     );
@@ -10329,6 +10611,7 @@ export async function setPlacement(args: Record<string, unknown>) {
           moved: moved.length,
           rotated: rotated.length,
           flipped: flipped.length,
+          ...(repaired.length > 0 ? { repaired: repaired.length } : {}),
           placement_drc: placementDrc,
           ...(unknownRefs.length > 0 ? { unknown_refs: unknownRefs } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
@@ -12709,8 +12992,7 @@ export async function addMotorWinding(args: Record<string, unknown>) {
           for (const fp of pcb.footprints) {
             for (const pad of fp.pads) {
               if (pad.net === net || !pad.layers.includes(t.layer)) continue;
-              const pw = padWorld(fp, pad);
-              if (pointSegDist(pw, t.a, t.b) < padApproxRadius(pad) + halfW + clearance) return false;
+              if (padSegDist(fp, pad, t.a, t.b) < halfW + clearance) return false;
             }
           }
         }
@@ -12729,8 +13011,7 @@ export async function addMotorWinding(args: Record<string, unknown>) {
           for (const fp of pcb.footprints) {
             for (const pad of fp.pads) {
               if (pad.net === net) continue;
-              const pw = padWorld(fp, pad);
-              if (Math.hypot(pw.x - v.x, pw.y - v.y) < padApproxRadius(pad) + viaR + clearance) {
+              if (padSegDist(fp, pad, v, v) < viaR + clearance) {
                 return false;
               }
             }
@@ -13079,7 +13360,23 @@ export function checkWinding(args: Record<string, unknown>) {
   };
 }
 
-/** Coarse pad radius from its shape, for feed-escape collision checks. */
+/** Distance from the segment ab to a pad's copper: 0 where they touch. A pad that
+ *  isn't round is taken as its rectangle, corners included. */
+function padSegDist(fp: Footprint, pad: Pad, a: Vec2, b: Vec2): number {
+  if (pad.shape.type === "Circle") {
+    return Math.max(0, pointSegDist(padWorld(fp, pad), a, b) - pad.shape.diameter / 2);
+  }
+  const { hx, hy } = padHalfExtents(pad.shape);
+  // The pad is a frame of its own inside the footprint's.
+  const frame = { ...fp, position: pad.position, rotation: pad.rotation ?? 0 };
+  const corners = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]].map(([x, y]) =>
+    padWorld(fp, { ...pad, position: padWorld(frame, { ...pad, position: { x: x!, y: y! } }) }),
+  );
+  if (pointInPolygon(a, corners)) return 0;
+  return Math.min(...corners.map((c, i) => windSegSegDist(a, b, c, corners[(i + 1) % 4]!)));
+}
+
+/** Coarse pad radius from its shape: how large to keep a via on it. */
 function padApproxRadius(pad: Pad): number {
   const s = pad.shape as { type: string; diameter?: number; width?: number; height?: number };
   if (s.type === "Circle") return (s.diameter ?? 1) / 2;
@@ -14826,7 +15123,7 @@ async function componentKeepouts(
       continue;
     }
     const local = localCourtyardAabb(fp.pads, fp.graphics ?? []);
-    const board = boardCourtyardAabb(local, fp.position, fp.rotation ?? 0, fp.front ?? true);
+    const board = boardCourtyardAabb(local, fp.position, fp.rotation ?? 0);
     if (!board) {
       warnings.push(`${fp.ref}: no 3D body, pads, or courtyard — keep-out skipped`);
       continue;

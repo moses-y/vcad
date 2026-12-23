@@ -958,8 +958,8 @@ describe("THT drill sizing (drill = lead + ~0.2mm)", () => {
 
     // 2.54mm header: standard 1.0mm drill, not the old pitch-scaled 1.016mm.
     for (const d of drill("J1")) expect(d).toBeLessThanOrEqual(1.0 + 1e-9);
-    // JST-PH 0.5mm post → 0.7mm drill, not the old flat 1.0mm.
-    for (const d of drill("J2")) expect(d).toBeCloseTo(0.7, 6);
+    // JST-PH's 0.5 mm square post is 0.71 across its corners; JST asks for 0.7 to 0.8.
+    for (const d of drill("J2")) expect(d).toBeCloseTo(0.8, 6);
 
     // No self-inflicted hole-to-hole / annular / drill manufacturing flags.
     const drc = out(await runDrc({ document_id: id, detail: "full" }));
@@ -2101,12 +2101,12 @@ describe("ecad session flow", () => {
       expect(Math.abs(p.position.y)).toBeLessThan(4);
     }
 
-    // DPAK: the tab (pad "2") is the largest pad.
+    // DPAK: the tab is the largest pad, and has the number of the middle lead.
     const q1 = fp("Q1");
     const area = (p: (typeof q1.pads)[number]) =>
       p.shape.type === "Rect" ? p.shape.width * p.shape.height : 0;
-    const tab = q1.pads.find((p) => p.number === "2")!;
-    expect(area(tab)).toBe(Math.max(...q1.pads.map(area)));
+    const largest = Math.max(...q1.pads.map(area));
+    expect(q1.pads.find((p) => area(p) === largest)!.number).toBe("2");
 
     // Unknown part: compact grid placeholder, on-board, one pad per pin.
     const x1 = fp("X1");
@@ -5094,6 +5094,103 @@ describe("set_placement", () => {
     expect(fp("R1").rotation).toBe(90);
     expect(fp("R1").front).toBe(false);
     expect(fp("R2").position).toEqual({ x: 30, y: 30 });
+  });
+
+  /** One three-pad part with no symmetry, drawn by the caller. */
+  async function lopsidedBoard(): Promise<string> {
+    const pad = (number: string, x: number, y: number, width: number, height: number) => ({
+      number,
+      padType: "SMD",
+      shape: { type: "Rect", width, height },
+      position: { x, y },
+      rotation: 0,
+      layers: ["FCu", "FPaste", "FMask"],
+    });
+    const created = out(
+      await createSchematic({
+        components: [
+          {
+            ref: "U1",
+            value: "x",
+            footprint: "Mine:LOPSIDED",
+            pads: [pad("1", -2, 1.5, 1, 0.6), pad("2", -2, -1, 0.6, 1.4), pad("3", 2.5, 0.5, 1.2, 2)],
+            pins: ["1", "2", "3"].map((number) => ({ number, name: `P${number}` })),
+          },
+        ],
+      }),
+    );
+    const id = created.document_id as string;
+    out(await placeComponents({ document_id: id, board_width: 30, board_height: 20 }));
+    return id;
+  }
+  const part = (id: string) => getPcbBoard(getSession(id)).footprints[0];
+  const place = (id: string, side?: string) =>
+    setPlacement({
+      document_id: id,
+      placements: [{ ref: "U1", x: 15, y: 10, rotation: 0, ...(side ? { side } : {}) }],
+    });
+  const boardPads = async (id: string) =>
+    (out(await getFootprint({ document_id: id, ref: "U1" })).pads as Array<Record<string, any>>).map(
+      (p) => [p.pin, p.board.x, p.board.y, ...p.layers],
+    );
+
+  it("moves pads to the back, shows the same in get_footprint, and brings them back", async () => {
+    const id = await lopsidedBoard();
+    out(await place(id, "top"));
+    const original = structuredClone(part(id));
+
+    expect(out(await place(id, "bottom")).flipped).toBe(1);
+    expect(part(id).front).toBe(false);
+    expect(await boardPads(id)).toEqual([
+      ["1", 13, 8.5, "BCu"],
+      ["2", 13, 11, "BCu"],
+      ["3", 17.5, 9.5, "BCu"],
+    ]);
+    expect(out(await place(id, "bottom")).flipped).toBe(0);
+
+    expect(out(await place(id, "top")).flipped).toBe(1);
+    expect(part(id)).toEqual(original);
+  });
+
+  it("repairs a part whose flag says bottom while its pads are on the front", async () => {
+    const id = await lopsidedBoard();
+    out(await place(id, "top"));
+    part(id).front = false; // how boards were saved before
+    out(await place(id));
+    expect(part(id).pads[0].layers).toContain("FCu"); // not moved silently
+
+    const res = out(await place(id, "bottom"));
+    expect(res.repaired).toBe(1);
+    expect(res.warnings.join(" ")).toContain("U1");
+    expect(part(id).pads[0].layers).toContain("BCu");
+    expect(part(id).pads[0].position).toEqual({ x: -2, y: -1.5 });
+  });
+
+  it("says that a keepout under a moved part stays, when it has no owner", async () => {
+    const id = await lopsidedBoard();
+    out(await place(id, "top"));
+    const keepout = {
+      outline: [{ x: 14, y: 9 }, { x: 16, y: 9 }, { x: 16, y: 11 }],
+      layers: ["FCu"],
+      noTracks: true,
+      noVias: true,
+      noPour: false,
+      noComponents: false,
+    };
+    const pcb = getPcbBoard(getSession(id)) as unknown as { keepouts: unknown[] };
+    pcb.keepouts = [keepout];
+    const res = out(await place(id, "bottom"));
+    expect(res.warnings.join(" ")).toContain("keepout");
+    expect(pcb.keepouts).toEqual([keepout]);
+  });
+
+  it("shows a footprint on the back before it is placed", async () => {
+    const at = { footprint: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", pins: 8 };
+    const front = out(await getFootprint(at)).pads as Array<Record<string, any>>;
+    const back = out(await getFootprint({ ...at, side: "back" })).pads as Array<Record<string, any>>;
+    expect(back[0].layers).toEqual(["BCu"]);
+    expect(back[0].board.x).toBeCloseTo(front[0].board.x);
+    expect(back[0].board.y).toBeCloseTo(-front[0].board.y);
   });
 
   it("collects unknown refs and warns on off-board landings", async () => {
