@@ -503,8 +503,27 @@ interface DerivedNets {
   netByPin: Map<string, string>;
   /** net name → pin refs ("R1.2"), for reporting back to the agent. */
   nets: Map<string, string[]>;
+  /** Pins and nets that are joined and must not be on a board. */
+  conflicts: NetConflict[];
   warnings: string[];
 }
+
+/** A short in the schematic, and what to do about it. */
+interface NetConflict {
+  what: string;
+  fix: string;
+}
+
+const conflictText = (conflicts: NetConflict[]): string => conflicts.map((c) => `${c.what}. `).join("");
+const conflictFix = (conflicts: NetConflict[]): string => [...new Set(conflicts.map((c) => c.fix))].join(" ");
+const conflictWarning = (c: NetConflict): string =>
+  `${c.what}. place_components will refuse this schematic. ${c.fix}`;
+
+const ONE_NAME_FIX =
+  "If nets are meant to be one, use one name for them in `nets`. If not, take the pin out of one of them, " +
+  "move the wire or label, or give the pins their own x and y.";
+const OWN_SPOT_FIX =
+  "Give pins that share a spot their own x and y, or connect them in `nets` instead of with a wire or label.";
 
 /** One source group of electrically-connected pins. */
 interface NetGroup {
@@ -517,6 +536,79 @@ interface NetGroup {
   pins: Array<{ ref: string; pin: string }>;
 }
 
+/** A part's pins by where they sit on it. */
+function pinsBySpot(comp: SchematicComponent): Map<string, SchematicPin[]> {
+  const bySpot = new Map<string, SchematicPin[]>();
+  for (const p of comp.pins) {
+    const spot = `${round2(p.position.x)} ${round2(p.position.y)}`;
+    bySpot.set(spot, [...(bySpot.get(spot) ?? []), p]);
+  }
+  return bySpot;
+}
+
+/** Whether pins are linked, one to the next, by a common name or declared net. */
+function meantAsOne(pins: SchematicPin[], declared: (p: SchematicPin) => string[]): boolean {
+  const tags = pins.map((p) => [
+    ...(["", "~"].includes(p.name.trim()) ? [] : [`name ${p.name.trim()}`]),
+    `number ${p.number}`,
+    ...declared(p).map((n) => `net ${n}`),
+  ]);
+  const linked = new Set(tags[0]);
+  let rest = tags.slice(1);
+  for (let before = -1; before !== rest.length; ) {
+    before = rest.length;
+    rest = rest.filter((t) => {
+      if (!t.some((x) => linked.has(x))) return true;
+      for (const x of t) linked.add(x);
+      return false;
+    });
+  }
+  return rest.length === 0;
+}
+
+/** Pins that were given no position: two or more of one part at its origin, or
+ *  all pins of a part on one spot. */
+function pinsWithoutPosition(sheet: SchematicSheet): Set<string> {
+  const loose = new Set<string>();
+  for (const comp of sheet.components) {
+    const bySpot = pinsBySpot(comp);
+    for (const [spot, pins] of bySpot) {
+      const atOrigin = spot === "0 0";
+      if (pins.length < 2 || !(atOrigin || bySpot.size === 1)) continue;
+      for (const p of pins) loose.add(pinKey(comp.ref, p.number));
+    }
+  }
+  return loose;
+}
+
+/**
+ * The nets the drawing makes: pins, wire ends and labels that share a point.
+ * Pins without a position share one only because nobody gave them any, so that
+ * alone doesn't connect them. A wire or label that reaches the spot does.
+ */
+async function drawnNets(sheet: SchematicSheet) {
+  const all = (await generateNetlist(sheet)).nets;
+  const loose = pinsWithoutPosition(sheet);
+  if (loose.size === 0) return all;
+  const keysOf = (net: (typeof all)[number]) => net.connections.map((c) => pinKey(c.component_ref, c.pin_number)).sort();
+  // Without the drawing only shared spots are left. A net that is the same
+  // with it, and has no label's name, owes nothing to a wire or label.
+  const spots = (await generateNetlist({ ...sheet, wires: [], labels: [], junctions: [] })).nets;
+  const spotOnly = new Set(spots.map((n) => JSON.stringify(keysOf(n))));
+  const byChance = new Set(
+    all
+      .filter((n) => /^NET-\d+$/.test(n.name) && spotOnly.has(JSON.stringify(keysOf(n))))
+      .flatMap(keysOf)
+      .filter((k) => loose.has(k)),
+  );
+  if (byChance.size === 0) return all;
+  const components = sheet.components.map((c) => ({
+    ...c,
+    pins: c.pins.filter((p) => !byChance.has(pinKey(c.ref, p.number))),
+  }));
+  return (await generateNetlist({ ...sheet, components })).nets;
+}
+
 /**
  * Derive per-pin net assignments for a sheet. Three sources, merged with
  * union-find:
@@ -526,6 +618,8 @@ interface NetGroup {
  *  2. the sheet's explicit `nets` map (net name → pin refs);
  *  3. name precedence: explicit > label-derived > auto NET-xxx. Disjoint
  *     nets that would collide on a non-mergeable name are renamed apart.
+ * Board, ERC, inspect_schematic and export take their nets from here. The
+ * kernel's ERC rules get them through synthesizeNettedSheet.
  */
 async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
   const warnings: string[] = [];
@@ -541,7 +635,7 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
   if (sheet.wires.length > 0 || sheet.labels.length > 0) {
     // Bridge same-named global labels with synthetic wires so the kernel's
     // position-based union-find merges them into one net.
-    const bridged: SchematicSheet = { ...sheet, wires: [...sheet.wires] };
+    const bridged: SchematicSheet = { ...sheet, nets: undefined, wires: [...sheet.wires] };
     const labelPositions = new Map<string, Vec2[]>();
     for (const label of sheet.labels) {
       if (label.scope === "Local") continue;
@@ -554,8 +648,7 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
         bridged.wires.push({ start: positions[i], end: positions[i + 1] });
       }
     }
-    const netlist = await generateNetlist(bridged);
-    for (const net of netlist.nets) {
+    for (const net of await drawnNets(bridged)) {
       if (net.connections.length === 0) continue;
       // Anonymous single-pin groups are just unconnected pins — skip. A
       // label-named single-pin group survives (the name was intentional).
@@ -640,16 +733,67 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
     }
   }
 
+  // Where nets that `nets` keeps apart meet: a pin listed in both, or
+  // something drawn that reaches pins of both (or a label with the other name).
+  const compByRef = new Map(sheet.components.map((c) => [c.ref, c]));
+  const declaredOf = new Map<string, Set<string>>();
+  for (const g of groups) {
+    if (!g.explicit) continue;
+    for (const p of g.pins) {
+      const k = pinKey(p.ref, p.pin);
+      declaredOf.set(k, (declaredOf.get(k) ?? new Set()).add(g.name!));
+    }
+  }
+  const explicitNets = new Set(groups.filter((g) => g.explicit && g.pins.length > 0).map((g) => g.name!));
+  const meetingPoints = (root: string): string[] => {
+    const where: string[] = [];
+    for (const [k, names] of declaredOf) {
+      if (names.size < 2 || find(k) !== root) continue;
+      const p = pinByKey.get(k)!;
+      where.push(`pin ${p.ref}.${p.pin} is listed in ${[...names].map((n) => `"${n}"`).join(" and ")}`);
+    }
+    for (const g of groups) {
+      if (g.explicit || g.pins.length === 0 || find(pinKey(g.pins[0].ref, g.pins[0].pin)) !== root) continue;
+      const on = new Map<string, string[]>();
+      for (const p of g.pins) {
+        const comp = compByRef.get(p.ref);
+        const pin = comp?.pins.find((q) => q.number === p.pin);
+        if (!comp || !pin) continue;
+        const at = pinWorldPosition(comp, pin);
+        for (const n of declaredOf.get(pinKey(p.ref, p.pin)) ?? []) {
+          on.set(n, [...(on.get(n) ?? []), `${p.ref}.${p.pin} at (${round2(at.x)}, ${round2(at.y)})`]);
+        }
+      }
+      if (g.name && g.mergeByName && explicitNets.has(g.name) && !on.has(g.name)) on.set(g.name, ["by its label"]);
+      if (on.size < 2) continue;
+      const few = (pins: string[]) => pins.slice(0, 3).join(", ") + (pins.length > 3 ? ` and ${pins.length - 3} more` : "");
+      where.push(`on the sheet, ${[...on].map(([n, pins]) => `"${n}" (${few(pins)})`).join(" meets ")}`);
+    }
+    return where.length > 0 ? where : ["they share pins or wires"];
+  };
+  const conflicts: NetConflict[] = [];
+  const clashing = new Set<string>();
+
   const netByPin = new Map<string, string>();
   const nets = new Map<string, string[]>();
   const usedNames = new Map<string, number>();
-  for (const entry of byRoot.values()) {
+  for (const [root, entry] of byRoot) {
     const explicitNames = [...entry.explicitNames].sort();
     const labelNames = [...entry.otherNames].filter((n) => !/^NET-\d+$/.test(n)).sort();
     const autoNames = [...entry.otherNames].filter((n) => /^NET-\d+$/.test(n)).sort();
     let name = explicitNames[0] ?? labelNames[0] ?? autoNames[0] ?? "NET-???";
     const distinct = [...new Set([...explicitNames, ...labelNames])];
-    if (distinct.length > 1) {
+    if (explicitNames.length > 1) {
+      const conflict = {
+        what:
+          `Nets ${explicitNames.map((n) => `"${n}"`).join(" and ")} are connected together, though \`nets\` declares them apart: ` +
+          meetingPoints(root).join("; "),
+        fix: ONE_NAME_FIX,
+      };
+      clashing.add(root);
+      conflicts.push(conflict);
+      warnings.push(conflictWarning(conflict));
+    } else if (distinct.length > 1) {
       warnings.push(
         `Nets ${distinct.map((n) => `"${n}"`).join(" and ")} are connected together (merged by shared pins/wires) — using "${name}". If that's not intended, check the netlist.`,
       );
@@ -675,7 +819,36 @@ async function deriveNets(sheet: SchematicSheet): Promise<DerivedNets> {
     nets.set(name, pinRefs.sort());
   }
 
-  return { netByPin, nets, warnings };
+  // Pins of one part on one spot can't be told apart by anything drawn there.
+  // They may share a net only if that is plainly meant: one net in `nets`, or
+  // one name (stacked GND pins). Nets that clash are already reported.
+  const drawnGroup = new Map<string, NetGroup>();
+  for (const g of groups) if (!g.explicit) for (const p of g.pins) drawnGroup.set(pinKey(p.ref, p.pin), g);
+  for (const comp of sheet.components) {
+    for (const pins of pinsBySpot(comp).values()) {
+      const byGroup = new Map<NetGroup, SchematicPin[]>();
+      for (const p of pins) {
+        const g = drawnGroup.get(pinKey(comp.ref, p.number));
+        if (g) byGroup.set(g, [...(byGroup.get(g) ?? []), p]);
+      }
+      for (const joined of byGroup.values()) {
+        if (joined.length < 2 || clashing.has(find(pinKey(comp.ref, joined[0].number)))) continue;
+        if (meantAsOne(joined, (p) => [...(declaredOf.get(pinKey(comp.ref, p.number)) ?? [])])) continue;
+        const at = pinWorldPosition(comp, joined[0]);
+        const numbers = joined.map((p) => p.number);
+        const conflict = {
+          what:
+            `Pins ${numbers.slice(0, -1).join(", ")} and ${numbers[numbers.length - 1]} of ${comp.ref} are connected together ` +
+            `at (${round2(at.x)}, ${round2(at.y)}): they share that spot on the sheet, and are neither in one net in \`nets\` nor of one name`,
+          fix: OWN_SPOT_FIX,
+        };
+        conflicts.push(conflict);
+        warnings.push(conflictWarning(conflict));
+      }
+    }
+  }
+
+  return { netByPin, nets, conflicts, warnings };
 }
 
 // ============================================================================
@@ -816,7 +989,9 @@ export const createSchematicSchema = {
             description:
               "Component pins. Optional when `part` (or `value`) names a part in " +
               "the database — pins are auto-resolved. Provide explicitly to override " +
-              "the database or to define a part it doesn't cover.",
+              "the database or to define a part it doesn't cover. Without x and y, pins all " +
+              "sit at the part's own position: connect them with `nets`. A wire or label " +
+              "there would short them, and place_components refuses that.",
             items: {
               type: "object" as const,
               properties: {
@@ -2394,13 +2569,29 @@ async function parseSheetDefinition(raw: Record<string, unknown>, i: number): Pr
   return { def: { name: raw.name, ports, body: built.sheet, instances }, built };
 }
 
+type FlatSheet = FlattenResult & {
+  /** Conflicts inside child sheets. Flattening merges their nets, so they can't
+   *  be seen on the flat sheet any more. */
+  conflicts: NetConflict[];
+};
+
 /** Flatten a (possibly hierarchical) sheet with the MCP netlister. */
-async function flattenSheet(sheet: SchematicSheet): Promise<FlattenResult> {
-  return flattenSchematic(sheet, async (s) => (await deriveNets(s)).nets);
+async function flattenSheet(sheet: SchematicSheet): Promise<FlatSheet> {
+  const inSheet = new Map<string, NetConflict[]>();
+  const flat = await flattenSchematic(sheet, async (body) => {
+    const derived = await deriveNets(body);
+    const name = sheet.hierarchy?.sheets?.find((d) => d.body.components === body.components)?.name ?? "?";
+    inSheet.set(
+      name,
+      derived.conflicts.map((c) => ({ ...c, what: `In sheet '${name}': ${c.what}` })),
+    );
+    return derived.nets;
+  });
+  return { ...flat, conflicts: [...inSheet.values()].flat() };
 }
 
 /** The document's schematic, flattened (hierarchy elaborated). */
-async function docFlatSchematic(doc: Document): Promise<FlattenResult | null> {
+async function docFlatSchematic(doc: Document): Promise<FlatSheet | null> {
   const sheet = (doc as Document & { schematic?: SchematicSheet }).schematic;
   if (!sheet) return null;
   return flattenSheet(sheet);
@@ -2596,7 +2787,10 @@ async function schematicSummary(
   // Resolve connectivity now and echo it back, so a broken netlist is
   // visible immediately instead of after placement.
   const derived = await deriveNets(flat.sheet);
-  warnings.push(...derived.warnings);
+  warnings.push(
+    ...flat.conflicts.map(conflictWarning),
+    ...derived.warnings,
+  );
   const netsPreview: Record<string, string[]> = {};
   for (const [name, pins] of derived.nets) netsPreview[name] = pins;
 
@@ -2898,8 +3092,16 @@ export async function placeComponents(args: Record<string, unknown>) {
   // Derive pad nets from schematic connectivity (wires + junctions + labels
   // + the explicit `nets` map) — see deriveNets. Pin names only serve as net
   // ids as a fallback when there's no connectivity at all.
-  const flatSchematic = (await flattenSheet(doc.schematic)).sheet;
+  const flat = await flattenSheet(doc.schematic);
+  const flatSchematic = flat.sheet;
   const derived = await deriveNets(flatSchematic);
+  const conflicts = [...flat.conflicts, ...derived.conflicts];
+  if (conflicts.length > 0) {
+    return ecadError(
+      `place_components REFUSED: pads would be shorted on the board. ${conflictText(conflicts)}` +
+        `Nothing was placed or changed. ${conflictFix(conflicts)}`,
+    );
+  }
   const netByPin = derived.netByPin;
   const useConnectivity = netByPin.size > 0;
   const warnings: string[] = [...derived.warnings];
@@ -5862,6 +6064,11 @@ export async function runErc(args: Record<string, unknown>) {
     }
   }
 
+  // Shorts in the schematic: place_components refuses these.
+  for (const c of [...flat.conflicts, ...derived.conflicts]) {
+    violations.push({ severity: "Error", message: c.what });
+  }
+
   // Kernel ERC: pin-type conflicts (output driving output) and floating power
   // inputs. These rules need a netlist; the kernel's own netlist is
   // coordinate-only, so we hand it the *derived* connectivity (which also
@@ -5945,6 +6152,8 @@ function isPinTypeOrPowerViolation(message: string): boolean {
  * `nets` map carries every connected pin's net, wires/labels are dropped (the
  * map already encodes them), and each component keeps only its connected pins
  * so the kernel's per-pin netlist never invents singleton nets for open pins.
+ * Every pin gets a spot of its own: the kernel joins whatever shares one, and
+ * pins without x and y all do. The rules used here report no positions.
  * Pin electrical types are preserved verbatim, which is what gives the kernel's
  * pin-type and power rules signal.
  */
@@ -5960,6 +6169,13 @@ function synthesizeNettedSheet(sheet: SchematicSheet, derived: DerivedNets): Sch
   }
   const nets: Record<string, string[]> = {};
   for (const [name, pins] of derived.nets) nets[name] = pins;
+  // By ref and number: a pin listed twice is one pin, and stays on one spot.
+  const spots = new Map<string, Vec2>();
+  const spotOf = (key: string): Vec2 => {
+    const spot = spots.get(key) ?? { x: 10 * spots.size, y: 0 };
+    spots.set(key, spot);
+    return spot;
+  };
   return {
     ...sheet,
     wires: [],
@@ -5967,7 +6183,12 @@ function synthesizeNettedSheet(sheet: SchematicSheet, derived: DerivedNets): Sch
     junctions: [],
     components: sheet.components.map((comp) => ({
       ...comp,
-      pins: comp.pins.filter((pin) => connectedByRef.get(comp.ref)?.has(pin.number)),
+      position: { x: 0, y: 0 },
+      rotation: 0,
+      mirror: false,
+      pins: comp.pins
+        .filter((pin) => connectedByRef.get(comp.ref)?.has(pin.number))
+        .map((pin) => ({ ...pin, position: spotOf(pinKey(comp.ref, pin.number)) })),
     })),
     nets,
   };
@@ -6359,52 +6580,11 @@ function withoutPositions(sheet: SchematicSheet, spread: boolean): SchematicShee
   };
 }
 
-/**
- * The nets a schematic is meant to have. On a sheet with wires or labels the
- * pins' positions count, and the pins of a part without pin positions all sit
- * on one spot. That alone doesn't connect them: the kernel spreads such pins
- * when it writes the file. So unless something drawn reaches that spot, they
- * are moved apart here too, far from everything else.
- */
-async function intendedNets(sheet: SchematicSheet): Promise<Map<string, string[]>> {
-  if (sheet.wires.length === 0 && sheet.labels.length === 0) return (await deriveNets(sheet)).nets;
-  const drawn = (await deriveNets({ ...sheet, nets: undefined })).nets;
-  const spotOf = new Map<string, string>();
-  for (const c of sheet.components) {
-    const spots = new Set(c.pins.map((p) => `${p.position.x} ${p.position.y}`));
-    if (c.pins.length < 2 || spots.size > 1) continue;
-    const { x, y } = c.pins[0].position;
-    const turn = x === 0 && y === 0 ? "" : ` ${x} ${y} ${c.rotation} ${c.mirror}`; // a turn moves no pin at the part's origin
-    for (const p of c.pins) spotOf.set(`${c.ref}.${p.number}`, `${c.position.x} ${c.position.y}${turn}`);
-  }
-  // Joined by that spot alone: no label's name, and no pin anywhere else.
-  const byChance = new Set(
-    [...drawn].filter(([name, pins]) => /^NET-\d+$/.test(name) && spotOf.has(pins[0]) && new Set(pins.map((p) => spotOf.get(p))).size === 1)
-      .flatMap(([, pins]) => pins),
-  );
-  let apart = 0;
-  const components = sheet.components.map((comp) => ({
-    ...comp,
-    pins: comp.pins.map((p) =>
-      byChance.has(`${comp.ref}.${p.number}`) ? { ...p, position: { x: 1e6 + 10 * ++apart, y: 1e6 } } : p,
-    ),
-  }));
-  return (await deriveNets({ ...sheet, components })).nets;
-}
-
-/** What KiCad would get wrong in this `.kicad_sch`, in plain words. `nets` are
- *  the sheet's nets, `declared` those of its `nets` table alone: pins that a
- *  drawing puts on one spot are one net in the first, but not in the second. */
-function schNetFaults(
-  text: string,
-  sheet: SchematicSheet,
-  nets: Map<string, string[]>,
-  declared: Map<string, string[]>,
-): string[] {
+/** What KiCad would get wrong in this `.kicad_sch`, in plain words. */
+function schNetFaults(text: string, sheet: SchematicSheet, nets: Map<string, string[]>): string[] {
   try {
     const pins = sheet.components.flatMap((c) => c.pins.map((p) => `${c.ref}.${p.number}`));
-    const read = readKicadSchNets(text);
-    return [...new Set([...compareSchNets(read, nets, pins), ...compareSchNets(read, declared, [])])];
+    return compareSchNets(readKicadSchNets(text), nets, pins);
   } catch (e) {
     return [e instanceof Error ? e.message : String(e)];
   }
@@ -6421,7 +6601,7 @@ type CheckedSchematic<T> =
  * still wrong is refused: it must never reach a file.
  */
 async function writeCheckedSchematic<T>(
-  stored: SchematicSheet,
+  { sheet: stored, conflicts: inSheets }: FlatSheet,
   write: (sheet: SchematicSheet) => Promise<T | null>,
   textOf: (value: T) => string,
 ): Promise<CheckedSchematic<T> | null> {
@@ -6431,11 +6611,20 @@ async function writeCheckedSchematic<T>(
     components: stored.components.map((c) => ({ ...c, rotation: (((c.rotation ?? 0) % 360) + 360) % 360 })),
   };
   const drawn = sheet.wires.length > 0 || sheet.labels.length > 0;
-  const nets = await intendedNets(sheet);
-  const declared = drawn ? (await deriveNets({ ...sheet, wires: [], labels: [] })).nets : nets;
+  const { nets, conflicts: onSheet } = await deriveNets(sheet);
+  const conflicts = [...inSheets, ...onSheet];
+  if (conflicts.length > 0) {
+    return {
+      ok: false,
+      error: ecadError(
+        `export_kicad REFUSED: the schematic has a short. ${conflictText(conflicts)}` +
+          `No files were written. ${conflictFix(conflicts)}`,
+      ),
+    };
+  }
   const first = await write(sheet);
   if (first === null) return null;
-  const faults = schNetFaults(textOf(first), sheet, nets, declared);
+  const faults = schNetFaults(textOf(first), sheet, nets);
   if (faults.length === 0) return { ok: true, value: first };
 
   const list = (f: string[]) => f.slice(0, 10).join("; ") + (f.length > 10 ? `; and ${f.length - 10} more` : "");
@@ -6443,7 +6632,7 @@ async function writeCheckedSchematic<T>(
   for (const spread of drawn ? [] : [false, true]) {
     const again = await write(withoutPositions(sheet, spread));
     if (again === null) return null;
-    left = schNetFaults(textOf(again), sheet, nets, declared);
+    left = schNetFaults(textOf(again), sheet, nets);
     if (left.length === 0) {
       return {
         ok: true,
@@ -6497,8 +6686,8 @@ export async function exportKicad(args: Record<string, unknown>) {
     if (!name) {
       return ecadError("Project filename must have a basename, e.g. 'board.kicad_pro'.");
     }
-    const sheet = (await docFlatSchematic(doc))?.sheet;
-    if (!sheet) {
+    const flat = await docFlatSchematic(doc);
+    if (!flat) {
       return ecadError(
         "A KiCad project bundle needs a schematic; this document has none. " +
           "Create one with create_schematic, or export the board alone as .kicad_pcb.",
@@ -6512,7 +6701,7 @@ export async function exportKicad(args: Record<string, unknown>) {
       );
     }
     const checked = await writeCheckedSchematic(
-      sheet,
+      flat,
       (s) => exportKicadProject(s, pcb, name),
       (files) => files.find(([n]) => n.endsWith(".kicad_sch"))?.[1] ?? "",
     );
@@ -6530,13 +6719,13 @@ export async function exportKicad(args: Record<string, unknown>) {
 
   if (ext === "kicad_sch") {
     format = "kicad_sch";
-    const sheet = (await docFlatSchematic(doc))?.sheet;
-    if (!sheet) {
+    const flat = await docFlatSchematic(doc);
+    if (!flat) {
       return ecadError(
         "Document has no schematic to export. Create one with create_schematic.",
       );
     }
-    const checked = await writeCheckedSchematic(sheet, exportKicadSch, (text) => text);
+    const checked = await writeCheckedSchematic(flat, exportKicadSch, (text) => text);
     if (checked && !checked.ok) return checked.error;
     content = checked?.value ?? null;
     schematicNote = checked?.note;
