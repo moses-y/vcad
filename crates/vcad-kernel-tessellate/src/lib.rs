@@ -2656,30 +2656,110 @@ fn tessellate_planar_face_core(outer_verts: &[Point3], reversed: bool) -> Triang
         return mesh;
     }
     let normal = newell_normal(outer_verts);
-    let Some(e1) = outer_verts
-        .windows(2)
-        .map(|w| w[1] - w[0])
-        .find(|e| e.norm() > 1e-12)
-    else {
-        return mesh;
-    };
     if normal.norm() < 1e-12 {
         return mesh;
     }
-    let u_axis = e1.normalize();
-    let v_axis = normal.cross(e1).normalize();
-    let origin = outer_verts[0];
-    let uv: Vec<(f64, f64)> = outer_verts
-        .iter()
-        .map(|p| {
-            let d = *p - origin;
-            (d.dot(u_axis), d.dot(v_axis))
-        })
-        .collect();
-    match earcut_polygon_with_holes(&uv, &[], outer_verts, &[], reversed) {
-        Some(alt) if planar_triangulation_is_sound(outer_verts, &alt) => alt,
-        _ => mesh,
+    let edges = || outer_verts.windows(2).map(|w| w[1] - w[0]);
+    // Points in line are only exactly in line in a frame that follows them,
+    // so there is a second try along the longest edge, with the corners on
+    // straight sides left out until the rest is filled.
+    let frames = [
+        edges().find(|e| e.norm() > 1e-12),
+        edges().max_by(|a, b| a.norm().total_cmp(&b.norm())),
+    ];
+    let mut whole = None;
+    for (attempt, e1) in frames.into_iter().flatten().enumerate() {
+        let u_axis = e1.normalize();
+        let v_axis = normal.cross(e1).normalize();
+        let origin = outer_verts[0];
+        let uv: Vec<(f64, f64)> = outer_verts
+            .iter()
+            .map(|p| {
+                let d = *p - origin;
+                (d.dot(u_axis), d.dot(v_axis))
+            })
+            .collect();
+        let alt = if attempt == 0 {
+            earcut_polygon_with_holes(&uv, &[], outer_verts, &[], reversed)
+        } else {
+            earcut_true_corners(&uv, outer_verts, reversed)
+        };
+        let Some(alt) = alt else {
+            continue;
+        };
+        if planar_triangulation_is_sound(outer_verts, &alt) {
+            return alt;
+        }
+        if whole.is_none() && planar_triangulation_covers(outer_verts, &alt) {
+            whole = Some(alt);
+        }
     }
+    // Flat triangles are a flaw; missing or doubled area is a wrong face.
+    if !planar_triangulation_covers(outer_verts, &mesh) {
+        return whole.unwrap_or(mesh);
+    }
+    mesh
+}
+
+/// Earcut of the corners of a ring where it really turns. The others are put
+/// back into the triangles along their sides.
+fn earcut_true_corners(
+    uv: &[(f64, f64)],
+    verts: &[Point3],
+    reversed: bool,
+) -> Option<TriangleMesh> {
+    let n = uv.len();
+    let mut kept: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, p, b) = (
+            uv[kept.last().copied().unwrap_or(n - 1)],
+            uv[i],
+            uv[(i + 1) % n],
+        );
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let (px, py) = (p.0 - a.0, p.1 - a.1);
+        let l2 = dx * dx + dy * dy;
+        let along = px * dx + py * dy;
+        let on_side =
+            along > 0.0 && along < l2 && (px * dy - py * dx).abs() <= 1e-9 * l2.max(l2.sqrt());
+        if !on_side {
+            kept.push(i);
+        }
+    }
+    let kept_uv: Vec<(f64, f64)> = kept.iter().map(|&i| uv[i]).collect();
+    let kept_verts: Vec<Point3> = kept.iter().map(|&i| verts[i]).collect();
+    let mut mesh = earcut_polygon_with_holes(&kept_uv, &[], &kept_verts, &[], reversed)?;
+    let mut tris: Vec<[u32; 3]> = mesh
+        .indices
+        .chunks(3)
+        .map(|t| [t[0], t[1], t[2]].map(|i| kept[i as usize] as u32))
+        .collect();
+    reinsert_dropped_boundary(&mut tris, uv, &[n]);
+    mesh.indices = tris.into_iter().flatten().collect();
+    mesh.vertices = verts
+        .iter()
+        .flat_map(|v| [v.x as f32, v.y as f32, v.z as f32])
+        .collect();
+    Some(mesh)
+}
+
+/// Whether the triangles of `mesh` add up to the area of the ring `verts`.
+fn planar_triangulation_covers(verts: &[Point3], mesh: &TriangleMesh) -> bool {
+    let polygon_area = 0.5 * newell_normal(verts).norm();
+    let p = |i: u32| {
+        let b = i as usize * 3;
+        Point3::new(
+            mesh.vertices[b] as f64,
+            mesh.vertices[b + 1] as f64,
+            mesh.vertices[b + 2] as f64,
+        )
+    };
+    let total: f64 = mesh
+        .indices
+        .chunks(3)
+        .map(|t| 0.5 * (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).norm())
+        .sum();
+    (total - polygon_area).abs() <= polygon_area * 1e-5
 }
 
 /// Whether `mesh` triangulates the ring `verts` with no zero-area triangle
@@ -11147,5 +11227,49 @@ mod delaunay_flip_tests {
         };
         fill_closed_boundary_loops(&mut m, 256, None, false);
         assert_eq!(m.indices, vec![0, 1, 2]);
+    }
+
+    /// A wall under a round head with a notch in each side: corners of the
+    /// notches lie in line with each other and with corners on the arc.
+    #[test]
+    fn notched_wall_under_an_arc_is_filled() {
+        let at = |x: f64, z: f64| Point3::new(x, 7.0, z);
+        let (r, side) = (34.0_f64, 30.0_f64);
+        let half = (side / r).asin();
+        let mut ring = vec![];
+        for i in 0..=100 {
+            let a = -half + 2.0 * half * i as f64 / 100.0;
+            let (x, z) = (r * a.sin(), -r * a.cos());
+            // A neighbour's corner on the chord, level with the notches.
+            if let Some(&Point3 { x: px, z: pz, .. }) = ring.last() {
+                if (pz + 22.0) * (z + 22.0) < 0.0 {
+                    let t = (-22.0 - pz) / (z - pz);
+                    ring.push(at(px + t * (x - px), -22.0));
+                }
+            }
+            ring.push(at(x, z));
+        }
+        for (x, z) in [
+            (30.0, -22.0),
+            (26.8, -22.0),
+            (26.8, -66.0),
+            (30.0, -66.0),
+            (30.0, -75.5),
+            (-30.0, -75.5),
+            (-30.0, -66.0),
+            (-26.8, -66.0),
+            (-26.8, -22.0),
+            (-30.0, -22.0),
+        ] {
+            ring.push(at(x, z));
+        }
+        for start in 0..ring.len() {
+            ring.rotate_left(1);
+            let mesh = tessellate_planar_face_core(&ring, false);
+            assert!(
+                planar_triangulation_is_sound(&ring, &mesh),
+                "starting at corner {start}"
+            );
+        }
     }
 }
