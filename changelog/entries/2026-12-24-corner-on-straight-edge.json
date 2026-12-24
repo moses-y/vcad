@@ -1,0 +1,13 @@
+{
+  "id": "2026-12-24-corner-on-straight-edge",
+  "version": "0.11.0",
+  "date": "2026-12-24",
+  "category": "fix",
+  "title": "Corner lost beside a straight edge in STL",
+  "summary": "An STL could lose a corner beside a long straight edge where bodies are joined. The corner now stays in place.",
+  "features": [
+    "tessellation",
+    "stl",
+    "glb"
+  ]
+}
