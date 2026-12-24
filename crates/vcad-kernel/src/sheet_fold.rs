@@ -32,6 +32,7 @@
 use vcad_kernel_math::{Point2, Point3, Transform, Vec3};
 use vcad_kernel_sheet::model::{Bend, Frame, SheetMetalModel};
 use vcad_kernel_sheet::poly2d::{self, Poly};
+use vcad_kernel_sheet::round_hole;
 use vcad_kernel_sketch::{SketchProfile, SketchSegment};
 
 use crate::Solid;
@@ -154,6 +155,80 @@ pub(crate) fn folded_pieces(
         }
     }
     Ok((moved, triangles))
+}
+
+/// Four corners, counter-clockwise from outside, and the normal at each.
+pub(crate) type Quad = ([Point3; 4], [Vec3; 4]);
+
+/// The model with its panels where the bends put them, and the closed surface
+/// of every bend with smooth normals. For showing and measuring the part.
+pub(crate) fn folded_bends(
+    model: &SheetMetalModel,
+) -> Result<(SheetMetalModel, Vec<Quad>), String> {
+    let (geos, offsets) = layout(model)?;
+    let mut moved = model.clone();
+    for (panel, &off) in moved.panels.iter_mut().zip(&offsets) {
+        panel.frame_bent.origin += off;
+    }
+    let half = 0.5 * model.thickness;
+    let mut quads = Vec::new();
+    for (bend, geo) in model.bends.iter().zip(&geos) {
+        let axis = offset_point(geo.h0, geo.n_conc, geo.rho) + offsets[bend.parent];
+        let from = -geo.n_conc;
+        let side = geo.m_hat - from * geo.m_hat.dot(from);
+        let side = side / side.norm();
+        let along = geo.dir * geo.len;
+        // Whether turning from the parent to the child is counter-clockwise
+        // seen against the hinge direction.
+        let ccw = from.cross(side).dot(geo.dir) > 0.0;
+        let mut push = |mut corners: [Point3; 4], mut normals: [Vec3; 4]| {
+            if !ccw {
+                corners.reverse();
+                normals.reverse();
+            }
+            quads.push((corners, normals));
+        };
+        // 5 degrees a step: 0.02 mm off the arc at a radius of 20 mm.
+        let steps = (bend.angle / 5f64.to_radians()).ceil() as usize;
+        let out = |k: usize| {
+            let a = bend.angle * k as f64 / steps as f64;
+            from * a.cos() + side * a.sin()
+        };
+        let (inner, outer) = (geo.rho - half, geo.rho + half);
+        for k in 0..steps {
+            let (a, b) = (out(k), out(k + 1));
+            let at = |d: Vec3, r: f64| axis + d * r;
+            let far = |d: Vec3, r: f64| axis + d * r + along;
+            push(
+                [at(a, outer), at(b, outer), far(b, outer), far(a, outer)],
+                [a, b, b, a],
+            );
+            push(
+                [at(b, inner), at(a, inner), far(a, inner), far(b, inner)],
+                [-b, -a, -a, -b],
+            );
+            // The two sides, at the hinge's ends.
+            push(
+                [at(a, inner), at(b, inner), at(b, outer), at(a, outer)],
+                [-geo.dir; 4],
+            );
+            push(
+                [far(b, inner), far(a, inner), far(a, outer), far(b, outer)],
+                [geo.dir; 4],
+            );
+        }
+        // Where it joins the panels, so that it is a closed body like them.
+        for (d, normal, last) in [(from, -side, false), (out(steps), Vec3::zeros(), true)] {
+            let (i, o) = (axis + d * inner, axis + d * outer);
+            if last {
+                let normal = side * bend.angle.cos() - from * bend.angle.sin();
+                push([i, i + along, o + along, o], [normal; 4]);
+            } else {
+                push([o, o + along, i + along, i], [normal; 4]);
+            }
+        }
+    }
+    Ok((moved, quads))
 }
 
 /// Build the folded sheet-metal solid for `model`.
@@ -318,17 +393,40 @@ fn extrude_panel_poly(poly: &Poly, frame: &Frame, t: f64) -> Result<Solid, Strin
             continue;
         }
         let mut ring = hole.clone();
+        let hole_base = offset_point(frame.origin, n, -t * 0.5 - 1.0);
         // Hole rings are CW (panel convention); the prism profile wants CCW.
         if poly2d::signed_area_f(&ring) < 0.0 {
             ring.reverse();
         }
-        let hole_base = offset_point(frame.origin, n, -t * 0.5 - 1.0);
-        let hole_profile = ring_profile(hole_base, frame.x_dir, frame.y_dir, &ring)?;
+        let hole_profile = match round_hole(&ring) {
+            // A true cylinder, not one flat per corner.
+            Some((center, radius)) => circle_profile(hole_base, frame, center, radius)?,
+            None => ring_profile(hole_base, frame.x_dir, frame.y_dir, &ring)?,
+        };
         let prism = Solid::extrude(hole_profile, n * (t + 2.0))
             .map_err(|e| format!("hole extrude: {e:?}"))?;
         slab = slab.difference(&prism);
     }
     Ok(slab)
+}
+
+/// A circle as a [`SketchProfile`] of two half arcs.
+fn circle_profile(
+    origin: Point3,
+    frame: &Frame,
+    center: Point2,
+    radius: f64,
+) -> Result<SketchProfile, String> {
+    let at = |x: f64| Point2::new(center.x + x, center.y);
+    let half = |start, end| SketchSegment::Arc {
+        start,
+        end,
+        center,
+        ccw: true,
+    };
+    let segments = vec![half(at(radius), at(-radius)), half(at(-radius), at(radius))];
+    SketchProfile::new(origin, frame.x_dir, frame.y_dir, segments)
+        .map_err(|e| format!("hole profile: {e:?}"))
 }
 
 /// Build a closed line-segment [`SketchProfile`] from a 2D ring.

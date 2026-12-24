@@ -25,15 +25,16 @@
 //! See `docs/design/sheet-metal.md` for the strategic vision; this module is
 //! the foundation tier exposed to the web app.
 
-use crate::sheet_fold::{folded_pieces, MAX_BEND_ANGLE};
+use crate::sheet_fold::{folded_bends, folded_pieces, MAX_BEND_ANGLE};
 use serde::{Deserialize, Serialize};
 use vcad_kernel_math::{Point2, Point3};
 use vcad_kernel_sheet::{
     add_edge_flange, add_hem, add_jog, apply_bend_relief, base_flange_polygon_with_holes,
     base_flange_rect, bend_sequence,
     bend_table::{self, BendTable},
-    check_dxf_folds_onto_part, check_manufacturability,
+    check_dxf_folds_onto_part, check_manufacturability, check_nested_dxf,
     cost::{estimate_cost, CostBreakdown, CostRates},
+    cut_panel,
     edge_flange::EdgeFlangeParams,
     flat_pattern_to_dxf,
     hem::{HemKind, HemParams},
@@ -41,9 +42,9 @@ use vcad_kernel_sheet::{
     nest_rectangles, nested_dxf,
     nesting::{NestingParams, NestingResult, PartFootprint},
     sequence::BendStep,
-    shop_catalog, BendDirection, BendRow, DrawingPose, FlangePosition, FlatPattern,
-    NestedPlacement, ReliefParams, SheetMetalModel, ShopCatalog, ShopProfile, Violation,
-    FOLD_CHECK_TOL_MM,
+    shop_catalog, BendDirection, BendRow, CutSegment, CutShape, DrawingPose, FlangePosition,
+    FlatPattern, NestedPlacement, PlacedPart, ReliefParams, SheetMetalModel, ShopCatalog,
+    ShopProfile, Violation, FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -112,6 +113,9 @@ enum ChainOp {
         #[serde(default)]
         depth: Option<f64>,
     },
+    /// Cut a round hole or a closed outline out of a panel, in the panel's
+    /// own coordinates (see [`vcad_kernel_sheet::cut`]).
+    Cut { panel_id: usize, shape: CutDto },
     /// Add a hem (180° fold) off `edge_index` of `panel_id`.
     Hem {
         panel_id: usize,
@@ -134,6 +138,73 @@ enum ChainOp {
         radius: Option<f64>,
         direction: BendDirection,
     },
+}
+
+/// What to cut out. Same shape as `vcad_ir::SheetMetalCutShape`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum CutDto {
+    /// A round hole.
+    Circle { center: XY, radius: f64 },
+    /// A closed outline, piece by piece.
+    Outline { segments: Vec<CutSegmentDto> },
+}
+
+/// One piece of a cut's outline. Same shape as `vcad_ir::SketchSegment2D`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum CutSegmentDto {
+    Line {
+        start: XY,
+        end: XY,
+    },
+    Arc {
+        start: XY,
+        end: XY,
+        center: XY,
+        ccw: bool,
+    },
+}
+
+/// A point as `{x, y}` (mm).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct XY {
+    x: f64,
+    y: f64,
+}
+
+impl From<&CutDto> for CutShape {
+    fn from(dto: &CutDto) -> Self {
+        let p = |p: XY| Point2::new(p.x, p.y);
+        match dto {
+            CutDto::Circle { center, radius } => Self::Circle {
+                center: p(*center),
+                radius: *radius,
+            },
+            CutDto::Outline { segments } => Self::Outline(
+                segments
+                    .iter()
+                    .map(|s| match *s {
+                        CutSegmentDto::Line { start, end } => CutSegment::Line {
+                            start: p(start),
+                            end: p(end),
+                        },
+                        CutSegmentDto::Arc {
+                            start,
+                            end,
+                            center,
+                            ccw,
+                        } => CutSegment::Arc {
+                            start: p(start),
+                            end: p(end),
+                            center: p(center),
+                            ccw,
+                        },
+                    })
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// A surface-marking (laser engrave) primitive on the base flange. Wire
@@ -185,6 +256,9 @@ fn resolve_engravings(ops: &[EngravingOp]) -> Result<Vec<Vec<Point2>>, String> {
 /// `error` is non-empty when something went wrong inside the kernel.
 #[derive(Debug, Clone, Serialize, Default)]
 struct SheetMetalEvalResult {
+    /// The folded part with its bends at their real radii: the panels and bends
+    /// the STEP file's solid is joined from, each a closed body, without the
+    /// solid's 0.02 mm step beside the bends.
     mesh: MeshDto,
     flat_pattern: FlatPatternDto,
     model: ModelSummaryDto,
@@ -342,12 +416,12 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
     // truth and is a cheap call on a tree of this size.
     vcad_kernel_sheet::unfold(&mut model).map_err(|e| format!("unfold: {e:?}"))?;
 
-    let mesh = tessellate_model(&model);
     let flat = FlatPattern::from_model(&model);
     // Merged-silhouette export fails loudly on disconnected flat patterns —
     // surface that as the result error rather than emitting a DXF the fab
     // would reject anyway.
     let (dxf, fold_check) = checked_dxf_of_model(&model, &flat)?;
+    let mesh = folded_mesh(&model)?;
     // Check against the chain's shop profile when one is named, else generic.
     let shop_profile = match chain_shop(&chain)? {
         Some(cat) => cat.shop_profile_for(&model.material, model.thickness),
@@ -663,13 +737,16 @@ fn nested_dxf_impl(placements_json: &str) -> Result<Vec<String>, String> {
     // Build a flat pattern per placement (own it so the slice of refs is
     // stable across the call).
     let mut flats: Vec<FlatPattern> = Vec::with_capacity(placements.len());
+    let mut own = Vec::with_capacity(placements.len());
     for (i, p) in placements.iter().enumerate() {
         let mut model =
             build_model(&p.chain, &table).map_err(|e| format!("placement #{i}: {e}"))?;
         vcad_kernel_sheet::unfold(&mut model)
             .map_err(|e| format!("placement #{i} unfold: {e:?}"))?;
         let flat = FlatPattern::from_model(&model);
-        checked_dxf_of_model(&model, &flat).map_err(|e| format!("placement #{i}: {e}"))?;
+        let (dxf, _) =
+            checked_dxf_of_model(&model, &flat).map_err(|e| format!("placement #{i}: {e}"))?;
+        own.push(dxf);
         flats.push(flat);
     }
     let placements_ref: Vec<NestedPlacement<'_>> = placements
@@ -683,7 +760,23 @@ fn nested_dxf_impl(placements_json: &str) -> Result<Vec<String>, String> {
             rotated: p.rotated,
         })
         .collect();
-    nested_dxf(&placements_ref).map_err(|e| format!("nested dxf: {e}"))
+    let sheets = nested_dxf(&placements_ref).map_err(|e| format!("nested dxf: {e}"))?;
+    // The parts are checked, but the sheet is what gets cut: read it back too.
+    for (i, sheet) in sheets.iter().enumerate() {
+        let (which, parts): (Vec<usize>, Vec<_>) = placements
+            .iter()
+            .zip(&own)
+            .enumerate()
+            .filter(|(_, (p, _))| p.sheet == i)
+            .map(|(k, (p, dxf))| {
+                let corner = [p.dx_mm, p.dy_mm];
+                (k, PlacedPart { dxf, corner })
+            })
+            .unzip();
+        check_nested_dxf(sheet, &parts)
+            .map_err(|e| format!("nested sheet {i} (placements {which:?} in order): {e}"))?;
+    }
+    Ok(sheets)
 }
 
 fn nest_impl(parts_json: &str, params_json: &str) -> Result<NestingResult, String> {
@@ -951,6 +1044,10 @@ fn build_model(chain: &[ChainOp], table: &BendTable) -> Result<SheetMetalModel, 
                 };
                 add_jog(&mut model, table, params).map_err(|e| format!("jog #{}: {e}", i + 1))?;
             }
+            ChainOp::Cut { panel_id, shape } => {
+                cut_panel(&mut model, *panel_id, &shape.into())
+                    .map_err(|e| format!("cut #{}: {e}", i + 1))?;
+            }
             ChainOp::BendRelief { width, depth } => {
                 relief = Some((*width, *depth));
             }
@@ -964,11 +1061,25 @@ fn build_model(chain: &[ChainOp], table: &BendTable) -> Result<SheetMetalModel, 
     Ok(model)
 }
 
-/// Foundation-tier tessellation: each panel becomes a thickness-`t` slab
-/// (top + bottom + side quads). Bend regions are not yet rendered as
-/// cylinders — adjacent panels meet at the hinge. The bend cylinders land
-/// alongside the springback / lofted-flange tier; this is sufficient for
-/// the property panel + flat pattern to be visibly meaningful.
+/// The folded part for showing and measuring: the panels where the bends put
+/// them, and the bends themselves.
+fn folded_mesh(model: &SheetMetalModel) -> Result<MeshDto, String> {
+    let (moved, bends) = folded_bends(model)?;
+    let mut mesh = tessellate_model(&moved);
+    for (corners, normal) in bends {
+        let base = (mesh.positions.len() / 3) as u32;
+        for (p, n) in corners.iter().zip(normal) {
+            mesh.positions.extend([p.x as f32, p.y as f32, p.z as f32]);
+            mesh.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
+        }
+        mesh.indices
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Ok(mesh)
+}
+
+/// Each panel as a slab of the sheet's thickness (top, bottom and sides), where
+/// the model's frames put it. The bends are not in here.
 fn tessellate_model(model: &SheetMetalModel) -> MeshDto {
     let mut positions: Vec<f32> = Vec::new();
     let mut normals: Vec<f32> = Vec::new();

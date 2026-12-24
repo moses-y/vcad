@@ -28,6 +28,7 @@
 pub mod base_flange;
 pub mod bend_table;
 pub mod cost;
+pub mod cut;
 pub mod dxf;
 pub mod edge_flange;
 pub mod flatten;
@@ -38,6 +39,7 @@ pub mod jog;
 pub mod manufacturability;
 pub mod materials;
 pub mod model;
+pub mod nested_check;
 pub mod nesting;
 pub mod poly2d;
 pub mod receipt;
@@ -52,6 +54,7 @@ pub use base_flange::{
 };
 pub use bend_table::{BendAllowance, BendTable, KFactorSource};
 pub use cost::{estimate_cost, CostBreakdown, CostRates};
+pub use cut::{cut_panel, round_hole, CutError, CutSegment, CutShape};
 pub use dxf::{
     flat_pattern_to_dxf, flat_pattern_to_dxf_with, nested_dxf, DxfOptions, NestedPlacement,
 };
@@ -69,6 +72,7 @@ pub use materials::{
     MaterialProperties,
 };
 pub use model::{Bend, BendDirection, BendId, Frame, Panel, PanelId, SheetMetalModel};
+pub use nested_check::{check_nested_dxf, PlacedPart};
 pub use nesting::{nest_rectangles, NestingParams, NestingResult, PartFootprint, Placement};
 pub use poly2d::Poly;
 pub use receipt::{cost_claims, manufacturability_claims, sheet_metal_receipt};

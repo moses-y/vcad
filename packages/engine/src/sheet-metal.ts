@@ -12,6 +12,7 @@ import type {
   CsgOp,
   Node,
   NodeId,
+  SheetMetalCutShape,
   SheetMetalDirection,
   SheetMetalEngraving,
   SheetMetalHemKind,
@@ -20,7 +21,7 @@ import type { TriangleMesh } from "./mesh.js";
 import { findWrappedRoot, type TransformInfo } from "./transform-walk.js";
 
 /** Whether `op` is any foundation-tier sheet-metal op (base flange, edge
- *  flange, hem, jog, or bend relief). The chain root and every detector key
+ *  flange, hem, jog, cut, or bend relief). The chain root and every detector key
  *  off this one list. */
 function isSheetMetalOp(op: CsgOp): boolean {
   return (
@@ -29,6 +30,7 @@ function isSheetMetalOp(op: CsgOp): boolean {
     op.type === "SheetMetalEdgeFlange" ||
     op.type === "SheetMetalHem" ||
     op.type === "SheetMetalJog" ||
+    op.type === "SheetMetalCut" ||
     op.type === "SheetMetalBendRelief"
   );
 }
@@ -324,6 +326,7 @@ export interface SheetMetalRendered {
 }
 
 interface RawResult {
+  /** The folded part, bends at their real radii: safe to measure. */
   mesh: { positions: number[]; indices: number[]; normals: number[] };
   flat_pattern: SheetMetalFlatPattern;
   model: SheetMetalModelSummary;
@@ -401,6 +404,12 @@ interface ChainOpJog {
   direction: SheetMetalDirection;
 }
 
+interface ChainOpCut {
+  type: "Cut";
+  panelId: number;
+  shape: SheetMetalCutShape;
+}
+
 interface ChainOpBendRelief {
   type: "BendRelief";
   /** Notch width (mm). Default `max(1.5·t, 1.0)`. */
@@ -415,6 +424,7 @@ type ChainOp =
   | ChainOpEdge
   | ChainOpHem
   | ChainOpJog
+  | ChainOpCut
   | ChainOpBendRelief;
 
 /** Map IR engravings to the kernel chain's wire shape (Vec2 → pairs). */
@@ -521,6 +531,9 @@ export function buildSheetMetalChain(
         ...(op.radius !== undefined ? { radius: op.radius } : {}),
         direction: op.direction,
       });
+      cursor = nodes[String(op.parent)];
+    } else if (op.type === "SheetMetalCut") {
+      tipToBase.push({ type: "Cut", panelId: op.panel_id, shape: op.shape });
       cursor = nodes[String(op.parent)];
     } else if (op.type === "SheetMetalBendRelief") {
       tipToBase.push({
