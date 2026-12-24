@@ -26,10 +26,12 @@
 //! `docs/design/sheet-metal.md`.
 
 pub mod base_flange;
+pub mod bend_limit;
 pub mod bend_table;
 pub mod cost;
 pub mod cut;
 pub mod dxf;
+pub mod dxf_facts;
 pub mod edge_flange;
 pub mod flatten;
 pub mod fold_check;
@@ -41,6 +43,7 @@ pub mod materials;
 pub mod model;
 pub mod nested_check;
 pub mod nesting;
+pub mod plate_side;
 pub mod poly2d;
 pub mod receipt;
 pub mod relief;
@@ -52,17 +55,22 @@ pub mod unfold;
 pub use base_flange::{
     base_flange_polygon, base_flange_polygon_with_holes, base_flange_rect, BaseFlangeError,
 };
+pub use bend_limit::{bend_limit, BendLimit};
 pub use bend_table::{BendAllowance, BendTable, KFactorSource};
 pub use cost::{estimate_cost, CostBreakdown, CostRates};
 pub use cut::{cut_panel, round_hole, CutError, CutSegment, CutShape};
 pub use dxf::{
     flat_pattern_to_dxf, flat_pattern_to_dxf_with, nested_dxf, DxfOptions, NestedPlacement,
 };
+pub use dxf_facts::{dxf_facts, DrawnBend, DrawnHole, DxfFacts};
 pub use edge_flange::{add_edge_flange, EdgeFlangeError, FlangePosition};
 pub use flatten::{
     flatten_solid, BendReport, FlattenError, FlattenOptions, MeshView, PanelReport, RecoveredSheet,
 };
-pub use fold_check::{check_dxf_folds_onto_part, BendRow, DrawingPose, FOLD_CHECK_TOL_MM};
+pub use fold_check::{
+    check_dxf_folds_onto_part, check_dxf_folds_onto_solid, BendRow, DrawingPose, SolidCheck,
+    FOLD_CHECK_TOL_MM,
+};
 pub use font::{text_to_polylines, text_width, FontError};
 pub use hem::{add_hem, HemKind, HemParams};
 pub use jog::{add_jog, JogParams, JogResult};

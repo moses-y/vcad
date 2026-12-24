@@ -32,7 +32,8 @@ use vcad_kernel_sheet::{
     add_edge_flange, add_hem, add_jog, apply_bend_relief, base_flange_polygon_with_holes,
     base_flange_rect, bend_sequence,
     bend_table::{self, BendTable},
-    check_dxf_folds_onto_part, check_manufacturability, check_nested_dxf,
+    check_dxf_folds_onto_part, check_dxf_folds_onto_solid, check_manufacturability,
+    check_nested_dxf,
     cost::{estimate_cost, CostBreakdown, CostRates},
     cut_panel,
     edge_flange::EdgeFlangeParams,
@@ -44,7 +45,7 @@ use vcad_kernel_sheet::{
     sequence::BendStep,
     shop_catalog, BendDirection, BendRow, CutSegment, CutShape, DrawingPose, FlangePosition,
     FlatPattern, NestedPlacement, PlacedPart, ReliefParams, SheetMetalModel, ShopCatalog,
-    ShopProfile, Violation, FOLD_CHECK_TOL_MM,
+    ShopProfile, SolidCheck, Violation, FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -306,7 +307,7 @@ struct FlatPatternDto {
     area_mm2: f64,
     /// `[min_x, min_y, max_x, max_y]`.
     bbox: [f64; 4],
-    /// Which face the flat is drawn from; null for a flat without bends.
+    /// Which face the flat is drawn from.
     drawn_from: Option<DrawnFromDto>,
     /// The finished DXF folded back up and compared with the part.
     fold_check: Option<FoldCheckDto>,
@@ -450,22 +451,27 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
 
 /// What came out of folding the finished DXF back up.
 #[derive(Debug, Clone, Serialize)]
-struct FoldCheckDto {
+pub(crate) struct FoldCheckDto {
     /// Largest distance between the folded DXF and the part (mm).
-    max_off_mm: f64,
+    pub(crate) max_off_mm: f64,
     /// How far off is still accepted (mm).
     limit_mm: f64,
+    /// Where holes drilled into the sheet's edge open. Not in the DXF.
+    #[serde(skip)]
+    pub(crate) edge_holes: Vec<[f64; 3]>,
 }
 
 const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat pattern for this part: \
     every flat is folded back up and compared, and vcad can't build a 180° fold";
 
 /// Write the DXF and fold it back up from its text; no DXF when it doesn't
-/// give `part`. See [`vcad_kernel_sheet::fold_check`].
-fn checked_dxf(
+/// give `part`, a closed `solid` or the pieces of a part drawn as sheet metal.
+/// See [`vcad_kernel_sheet::fold_check`].
+pub(crate) fn checked_dxf(
     flat: &FlatPattern,
     pose: DrawingPose,
     part: &[[Point3; 3]],
+    solid: bool,
 ) -> Result<(String, FoldCheckDto), String> {
     let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
     let rows: Vec<BendRow> = flat
@@ -477,18 +483,28 @@ fn checked_dxf(
             k_factor: c.k_factor,
         })
         .collect();
-    let off = check_dxf_folds_onto_part(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
-        .map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
+    let (t, tol) = (flat.thickness, FOLD_CHECK_TOL_MM);
+    let checked = if solid {
+        check_dxf_folds_onto_solid(&dxf, &rows, t, pose, part, tol)
+    } else {
+        check_dxf_folds_onto_part(&dxf, &rows, t, pose, part, tol).map(|off| SolidCheck {
+            off,
+            edge_holes: Vec::new(),
+        })
+    };
+    let checked =
+        checked.map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
     let check = FoldCheckDto {
-        max_off_mm: off,
+        max_off_mm: checked.off,
         limit_mm: FOLD_CHECK_TOL_MM,
+        edge_holes: checked.edge_holes,
     };
     Ok((dxf, check))
 }
 
 /// The folded part as triangles: the panels and bends the STEP file's solid is
 /// joined from (`the_check_folds_onto_the_solid` compares the two).
-fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String> {
+pub(crate) fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String> {
     let (moved, mut triangles) = folded_pieces(model)?;
     let mesh = tessellate_model(&moved);
     let corner = |i: u32| {
@@ -506,7 +522,7 @@ fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String>
 }
 
 /// [`checked_dxf`] for an authored part.
-fn checked_dxf_of_model(
+pub(crate) fn checked_dxf_of_model(
     model: &SheetMetalModel,
     flat: &FlatPattern,
 ) -> Result<(String, FoldCheckDto), String> {
@@ -521,7 +537,7 @@ fn checked_dxf_of_model(
         x: root.x_dir,
         y: root.y_dir,
     };
-    checked_dxf(flat, pose, &part)
+    checked_dxf(flat, pose, &part, false)
 }
 
 /// Result of [`check_sheet_metal`].
@@ -921,6 +937,14 @@ fn chain_relief_params(
     }
 }
 
+/// Build the part a chain describes. The chain is the JSON
+/// [`evaluate_sheet_metal_chain`] takes.
+pub fn sheet_metal_model(chain_json: &str) -> Result<SheetMetalModel, String> {
+    let chain: Vec<ChainOp> =
+        serde_json::from_str(chain_json).map_err(|e| format!("chain JSON: {e}"))?;
+    build_model(&chain, &BendTable::builtin())
+}
+
 fn build_model(chain: &[ChainOp], table: &BendTable) -> Result<SheetMetalModel, String> {
     let shop = chain_shop(chain)?;
     let mut iter = chain.iter();
@@ -1318,14 +1342,14 @@ fn flat_pattern_to_dto(flat: FlatPattern, fold_check: FoldCheckDto) -> FlatPatte
         creases,
         area_mm2: flat.area_mm2,
         bbox: [bbox.0 .0, bbox.0 .1, bbox.1 .0, bbox.1 .1],
-        drawn_from: has_bends.then_some(DrawnFromDto {
+        drawn_from: Some(DrawnFromDto {
             panel: flat.drawn_from.panel,
             normal: [
                 flat.drawn_from.normal.x,
                 flat.drawn_from.normal.y,
                 flat.drawn_from.normal.z,
             ],
-            note: DRAWN_FROM_NOTE,
+            note: if has_bends { DRAWN_FROM_NOTE } else { "" },
         }),
         fold_check: Some(fold_check),
     }
@@ -1832,7 +1856,17 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         x: root.x_dir,
         y: root.y_dir,
     };
-    let (dxf, fold_check) = checked_dxf(&flat, pose, &part)?;
+    let (dxf, fold_check) = checked_dxf(&flat, pose, &part, true)?;
+    let edge_holes = (!fold_check.edge_holes.is_empty()).then(|| {
+        let at = |[x, y, z]: &[f64; 3]| format!("({x:.2}, {y:.2}, {z:.2})");
+        let places: Vec<String> = fold_check.edge_holes.iter().map(at).collect();
+        format!(
+            "{} hole(s) or groove(s) in the sheet's edge are not in the DXF and have to be made \
+             after cutting: {}",
+            places.len(),
+            places.join(", ")
+        )
+    });
     let shop = match req.shop_profile.as_deref() {
         Some(id) if !id.is_empty() => shop_catalog(id)
             .map_err(|e| e.to_string())?
@@ -1859,7 +1893,12 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         recovered_volume_mm3: recovered.recovered_volume,
         panels: recovered.panels.clone(),
         bends: recovered.bends.clone(),
-        warnings: recovered.warnings.clone(),
+        warnings: recovered
+            .warnings
+            .iter()
+            .cloned()
+            .chain(edge_holes)
+            .collect(),
         cost: req.quantity.map(|q| {
             let rates = req.rates.clone().unwrap_or_else(CostRates::generic);
             estimate_cost(&recovered.model, &flat_for_cost, q.max(1), &rates)

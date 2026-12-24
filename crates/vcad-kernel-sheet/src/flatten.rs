@@ -19,8 +19,9 @@
 //! 2. **Panel pairing.** A panel is a pair of antiparallel clusters that
 //!    overlap in projection and are separated by the *same* distance as every
 //!    other pair — that common separation is the material thickness. Picking
-//!    the **smallest** consistent separation is what stops a 100×50×5 plate
-//!    from being read as a 50 mm-thick part standing on edge.
+//!    the separation that most of the surface shares is what stops a 100×50×5
+//!    plate from being read as a 50 mm-thick part standing on edge, and an 8 mm
+//!    plate with a 7 mm web beside a slot from being read as 7 mm thick.
 //! 3. **Bend recognition.** For each pair of non-parallel panels, the bend
 //!    axis is `nP × nC`; the connecting band is the edge-connected run of
 //!    unassigned triangles whose normals are perpendicular to that axis
@@ -64,6 +65,9 @@ pub struct MeshView<'a> {
     pub indices: &'a [u32],
 }
 
+/// A slab is a plate when it is at least this many times as long as it is thick.
+const PLATE_LENGTH: f64 = 2.0;
+
 /// Tuning for [`flatten_solid`]. [`Default`] is tuned for kernel-tessellated
 /// millimetre parts.
 #[derive(Debug, Clone)]
@@ -83,6 +87,9 @@ pub struct FlattenOptions {
     pub material: String,
     /// Manual K-factor override; skips the table.
     pub manual_k: Option<f64>,
+    /// Side a flat plate is drawn from, see
+    /// [`SheetMetalModel::draw_plate_from`]. Not for bent parts.
+    pub draw_from: Option<Vec3>,
 }
 
 impl Default for FlattenOptions {
@@ -95,6 +102,7 @@ impl Default for FlattenOptions {
             simplify_tol: 1.0e-4,
             material: "al-soft".to_string(),
             manual_k: None,
+            draw_from: None,
         }
     }
 }
@@ -137,12 +145,15 @@ pub enum FlattenError {
     FlatMismatch(String),
     /// Two bends meet in one point, and that is where unfolding failed.
     BendsMeet(Box<FlattenError>),
+    /// A side to draw from was given that the part doesn't have.
+    DrawnSide(String),
 }
 
 impl std::fmt::Display for FlattenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FlattenError::EmptyMesh => write!(f, "mesh is empty"),
+            FlattenError::DrawnSide(why) => write!(f, "{why}"),
             FlattenError::NoFacePairs => write!(
                 f,
                 "no constant-thickness wall found: the part has no pair of parallel, \
@@ -387,14 +398,46 @@ fn build_tris(verts: &[Point3], tris: &[[usize; 3]]) -> Vec<Tri> {
         .collect()
 }
 
+/// Cosine of 0.05 degrees: closer than any facet of a bend to its flat.
+const SAME_DIRECTION: f64 = 0.999_999_62;
+
 /// Edge-connected planar clusters. Two triangles join only if they share an
 /// edge *and* agree on the plane, so coplanar-but-disjoint faces stay apart.
+///
+/// A triangle thinner than the plane tolerance has no direction of its own,
+/// only rounding noise. It belongs to the face its corners lie on; left out, a
+/// row of them would cut that face in two.
+///
+/// A bend starts along the face, so its first facets are off the plane by very
+/// little. What joins therefore either has the face's direction almost exactly
+/// or has its corners on the plane to within rounding. The plane is the average
+/// over all triangles so far: one narrow triangle's own is too inexact far away.
 fn cluster_planes(
     tri: &[Tri],
+    verts: &[Point3],
     edges: &HashMap<(usize, usize), Vec<usize>>,
     opts: &FlattenOptions,
 ) -> (Vec<Cluster>, Vec<usize>) {
     let cos_tol = opts.plane_angle_tol_deg.to_radians().cos();
+    let sliver: Vec<bool> = tri
+        .iter()
+        .map(|t| {
+            let side = |k: usize| (verts[t.v[(k + 1) % 3]] - verts[t.v[k]]).norm();
+            let longest = side(0).max(side(1)).max(side(2));
+            2.0 * t.area < opts.plane_offset_tol * longest
+        })
+        .collect();
+    // Mesh corners are single precision.
+    let farthest = verts.iter().map(|v| (v - Point3::origin()).norm());
+    let rounding = 1e-5 + 4.0 * f64::from(f32::EPSILON) * farthest.fold(0.0, f64::max);
+    let lies_on = |t: usize, cl: &Cluster, tol: f64| {
+        let off = |v: usize| (verts[v] - Point3::origin()).dot(cl.n) - cl.d;
+        tri[t].v.iter().all(|&v| off(v).abs() <= tol)
+    };
+    let middle = |t: usize| {
+        let at = |k: usize| verts[tri[t].v[k]] - Point3::origin();
+        (at(0) + at(1) + at(2)) * (1.0 / 3.0)
+    };
     let mut owner = vec![usize::MAX; tri.len()];
     let mut clusters: Vec<Cluster> = Vec::new();
     // Seed from the largest triangles so cluster planes are well conditioned.
@@ -412,10 +455,20 @@ fn cluster_planes(
             tris: Vec::new(),
         };
         let mut stack = vec![seed];
+        let mut later = Vec::new();
         owner[seed] = cid;
-        while let Some(t) = stack.pop() {
+        let (mut normals, mut middles, mut weight) = (tri[seed].n * 0.0, tri[seed].n * 0.0, 0.0);
+        // Slivers last, when the plane is known best.
+        while let Some(t) = stack.pop().or_else(|| later.pop()) {
             cl.area += tri[t].area;
             cl.tris.push(t);
+            if !sliver[t] {
+                normals += tri[t].n * tri[t].area;
+                middles += middle(t) * tri[t].area;
+                weight += tri[t].area;
+                cl.n = normals * (1.0 / normals.norm());
+                cl.d = middles.dot(cl.n) / weight;
+            }
             for k in 0..3 {
                 let (a, b) = (tri[t].v[k], tri[t].v[(k + 1) % 3]);
                 let key = if a < b { (a, b) } else { (b, a) };
@@ -423,14 +476,20 @@ fn cluster_planes(
                     if owner[nb] != usize::MAX {
                         continue;
                     }
-                    if tri[nb].n.dot(cl.n) < cos_tol {
-                        continue;
-                    }
-                    if (tri[nb].d - cl.d).abs() > opts.plane_offset_tol {
+                    let cos = tri[nb].n.dot(cl.n);
+                    let joins = lies_on(nb, &cl, rounding) && (sliver[nb] || cos >= cos_tol)
+                        || !sliver[nb]
+                            && cos >= SAME_DIRECTION
+                            && lies_on(nb, &cl, opts.plane_offset_tol);
+                    if !joins {
                         continue;
                     }
                     owner[nb] = cid;
-                    stack.push(nb);
+                    if sliver[nb] {
+                        later.push(nb);
+                    } else {
+                        stack.push(nb);
+                    }
                 }
             }
         }
@@ -549,7 +608,7 @@ fn flatten_solid_checked(
     let volume = mesh_volume(&verts, &faces).abs();
     let tri = build_tris(&verts, &faces);
     let edges = edge_map(&faces);
-    let (clusters, owner) = cluster_planes(&tri, &edges, opts);
+    let (clusters, owner) = cluster_planes(&tri, &verts, &edges, opts);
 
     let total_area: f64 = tri.iter().map(|t| t.area).sum();
     let min_face_area = total_area * 1.0e-4;
@@ -597,14 +656,22 @@ fn flatten_solid_checked(
     if pairs.is_empty() {
         return Err(FlattenError::NoFacePairs);
     }
-    // The material thickness is the *smallest* wall separation: a plate's
-    // length and width also pair up their side walls, and those pairings must
-    // lose.
+    // The material thickness is the separation with the most face area behind
+    // it, and the smaller one of two equals. A plate's side walls also pair up,
+    // across its length and width and across every web beside a slot. The
+    // smallest separation won't do: a web can be thinner than the plate.
+    let within = |sep: f64| (sep * opts.thickness_tol_frac).max(opts.plane_offset_tol * 2.0);
+    let shared = |sep: f64| -> f64 {
+        let same = pairs.iter().filter(|p| (p.sep - sep).abs() <= within(sep));
+        same.map(|p| clusters[p.inner].area).sum()
+    };
+    let most = pairs.iter().map(|p| shared(p.sep)).fold(0.0, f64::max);
     let thickness = pairs
         .iter()
         .map(|p| p.sep)
-        .fold(f64::INFINITY, |m, s| m.min(s));
-    let tol = (thickness * opts.thickness_tol_frac).max(opts.plane_offset_tol * 2.0);
+        .filter(|&sep| shared(sep) >= most * (1.0 - 1e-6))
+        .fold(f64::INFINITY, f64::min);
+    let tol = within(thickness);
     // Largest faces first, so which pair wins when a cluster could pair two
     // ways is a property of the geometry, not of cluster iteration order.
     pairs.sort_by(|a, b| {
@@ -613,6 +680,37 @@ fn flatten_solid_checked(
             .total_cmp(&clusters[a.outer].area)
             .then(a.outer.cmp(&b.outer))
     });
+    // A flat plate is one pair of faces that holds the whole part between them.
+    // Settled first, because a narrow one, about as wide as it is thick, has
+    // side walls that pair up as well as its faces do. An extruded L is such a
+    // slab too, as thick as the L is wide, but it has thinner walls. A cube is
+    // a block, not a plate.
+    let farthest = |from: Point3, n: Vec3| {
+        let across = |v: &Point3| {
+            let d = v - from;
+            (d - d.dot(n) * n).norm()
+        };
+        let far = verts.iter().map(|v| (across(v), *v));
+        far.max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((0.0, from))
+    };
+    let plate = pairs.iter().position(|p| {
+        let n = clusters[p.outer].n;
+        let along = verts.iter().map(|v| (v - Point3::origin()).dot(n));
+        let (lo, hi) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
+        });
+        let held = clusters[p.outer].area * p.sep;
+        let length = farthest(farthest(verts[0], n).1, n).0;
+        p.sep <= thickness + within(thickness)
+            && length >= PLATE_LENGTH * p.sep
+            && hi - lo <= p.sep + opts.plane_offset_tol * 2.0
+            && (held - volume).abs() <= opts.volume_tol_frac * volume
+    });
+    let (thickness, pairs) = match plate {
+        Some(i) => (pairs[i].sep, vec![pairs.swap_remove(i)]),
+        None => (thickness, pairs),
+    };
     let mut kept: Vec<FacePair> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     for p in pairs {
@@ -713,6 +811,12 @@ fn flatten_solid_checked(
     let mut flat = crate::unfold::FlatPattern::from_model(&model);
     tamper(&mut flat);
     verify_flat(&geo, &found, &model, &flat, thickness).map_err(explain)?;
+    let mut model = model;
+    if geo.len() == 1 || opts.draw_from.is_some() {
+        model
+            .draw_plate_from(opts.draw_from)
+            .map_err(FlattenError::DrawnSide)?;
+    }
 
     // ── round-trip: does the recovered sheet account for the solid? ──
     let mut recovered: f64 = geo.iter().map(|g| g.area * thickness).sum();
@@ -1123,7 +1227,7 @@ fn detect_bend(
     if chain_i.is_empty() || chain_j.is_empty() {
         return Err(FlattenError::BadBend(format!(
             "panels {i} and {j} are joined by a curved band that does not reach both \
-             outer faces"
+             outer faces: a sharp outside corner is an extruded or milled angle, not a bent sheet"
         )));
     }
     let (h0, h1, length) = hinge_span(verts, &chain_i, axis);
@@ -1133,6 +1237,35 @@ fn detect_bend(
             "bend between panels {i} and {j} has zero length"
         )));
     }
+
+    // Project each tangent line onto its own panel's mid-plane so it lands in
+    // that panel's 2D frame exactly.
+    let onto = |p: Point3, g: &PanelGeo| -> Point3 {
+        let r = p - g.origin;
+        p - g.normal * r.dot(g.normal)
+    };
+    let hinge_parent = (onto(h0, &geo[i]), onto(h1, &geo[i]));
+    let hinge_child = (onto(c0, &geo[j]), onto(c1, &geo[j]));
+
+    // The angle between the way the sheet runs out of one panel and into the
+    // other. The two normals alone can't tell it from its supplement: which
+    // face of a panel is called the outer one depends on their areas, and a
+    // hole can swap them on one panel and not on the other.
+    let across = hinge_child.0 - hinge_parent.0;
+    let across = across - axis * across.dot(axis);
+    let onward = |n: Vec3| {
+        let d = axis.cross(n);
+        if d.dot(across) < 0.0 {
+            d * -1.0
+        } else {
+            d
+        }
+    };
+    let angle = if across.norm() > 1e-3 * thickness {
+        onward(ni).dot(onward(nj)).clamp(-1.0, 1.0).acos()
+    } else {
+        angle
+    };
 
     // Radius from the arc's own area: A = θ·R·W for each cylindrical surface.
     // The inner surface is the one that touches both panels' inner faces.
@@ -1170,20 +1303,14 @@ fn detect_bend(
         )));
     }
 
-    // Project each tangent line onto its own panel's mid-plane so it lands in
-    // that panel's 2D frame exactly.
-    let onto = |p: Point3, g: &PanelGeo| -> Point3 {
-        let r = p - g.origin;
-        p - g.normal * r.dot(g.normal)
-    };
     Ok(Some(RawBend {
         parent: i,
         child: j,
         angle,
         radius,
         length,
-        hinge_parent: (onto(h0, &geo[i]), onto(h1, &geo[i])),
-        hinge_child: (onto(c0, &geo[j]), onto(c1, &geo[j])),
+        hinge_parent,
+        hinge_child,
     }))
 }
 
