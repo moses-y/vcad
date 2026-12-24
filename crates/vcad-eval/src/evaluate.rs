@@ -2256,9 +2256,8 @@ fn build_sheet_model(
         } => Err(sm(format!(
             "sheet-metal hem (panel {panel_id}, edge {edge_index}): the folded-solid \
              builder cannot construct a 180° fold — its bend construction degenerates \
-             as the two panel planes become parallel. Hems still unfold, flat-pattern \
-             and export to DXF on the sheet-metal path; only the kernel-direct fold \
-             (vcad info / export / render) is missing them"
+             as the two panel planes become parallel. Its flat pattern is refused too, \
+             because it can't be folded back up and checked"
         ))),
 
         CsgOp::SheetMetalJog {
@@ -4407,7 +4406,6 @@ mod tests {
     use vcad_ir::ecad::PadType;
     use vcad_ir::Vec2;
 
-    /// A sound combined cut is kept as it is, not cut again tool by tool.
     #[test]
     fn batch_budget_counts_size_not_time() {
         let block = Solid::cube(1.0, 1.0, 1.0);
@@ -4423,6 +4421,7 @@ mod tests {
         assert!(!budget.spend(&block, &block), "spent stays spent");
     }
 
+    /// A sound combined cut is kept as it is, not cut again tool by tool.
     #[test]
     fn a_sound_combined_cut_stays() {
         let base = Solid::cube(60.0, 40.0, 10.0);

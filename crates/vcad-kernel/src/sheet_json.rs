@@ -25,13 +25,14 @@
 //! See `docs/design/sheet-metal.md` for the strategic vision; this module is
 //! the foundation tier exposed to the web app.
 
+use crate::sheet_fold::{folded_pieces, MAX_BEND_ANGLE};
 use serde::{Deserialize, Serialize};
-use vcad_kernel_math::Point2;
+use vcad_kernel_math::{Point2, Point3};
 use vcad_kernel_sheet::{
     add_edge_flange, add_hem, add_jog, apply_bend_relief, base_flange_polygon_with_holes,
     base_flange_rect, bend_sequence,
     bend_table::{self, BendTable},
-    check_manufacturability,
+    check_dxf_folds_onto_part, check_manufacturability,
     cost::{estimate_cost, CostBreakdown, CostRates},
     edge_flange::EdgeFlangeParams,
     flat_pattern_to_dxf,
@@ -40,8 +41,9 @@ use vcad_kernel_sheet::{
     nest_rectangles, nested_dxf,
     nesting::{NestingParams, NestingResult, PartFootprint},
     sequence::BendStep,
-    shop_catalog, BendDirection, FlangePosition, FlatPattern, NestedPlacement, ReliefParams,
-    SheetMetalModel, ShopCatalog, ShopProfile, Violation,
+    shop_catalog, BendDirection, BendRow, DrawingPose, FlangePosition, FlatPattern,
+    NestedPlacement, ReliefParams, SheetMetalModel, ShopCatalog, ShopProfile, Violation,
+    FOLD_CHECK_TOL_MM,
 };
 
 /// One op in a sheet-metal evaluation chain. Tag uses the same wire spelling
@@ -230,7 +232,25 @@ struct FlatPatternDto {
     area_mm2: f64,
     /// `[min_x, min_y, max_x, max_y]`.
     bbox: [f64; 4],
+    /// Which face the flat is drawn from; null for a flat without bends.
+    drawn_from: Option<DrawnFromDto>,
+    /// The finished DXF folded back up and compared with the part.
+    fold_check: Option<FoldCheckDto>,
 }
+
+/// The face the flat pattern (and its bend labels) is seen from.
+#[derive(Debug, Clone, Serialize)]
+struct DrawnFromDto {
+    /// Base panel id.
+    panel: usize,
+    /// Normal of the visible base-panel face, in the part's coordinates.
+    normal: [f64; 3],
+    /// How to read the labels, in words.
+    note: &'static str,
+}
+
+const DRAWN_FROM_NOTE: &str =
+    "Up / BEND_UP: the flange folds toward you as drawn. Down / BEND_DOWN: away from you.";
 
 #[derive(Debug, Clone, Serialize)]
 struct FlatCreaseDto {
@@ -240,6 +260,8 @@ struct FlatCreaseDto {
     k_factor: f64,
     k_factor_source: Option<String>,
     direction: BendDirection,
+    /// The side of the sheet `direction` is seen from, in words.
+    seen_from: String,
     bend_id: usize,
 }
 
@@ -256,7 +278,14 @@ struct ModelSummaryDto {
     panel_count: usize,
     bend_count: usize,
     bends: Vec<BendSummaryDto>,
+    /// Set when a bend's `direction` and `drawn_direction` differ: why, and
+    /// which one to bend by.
+    direction_note: Option<&'static str>,
 }
+
+const DIRECTION_NOTE: &str = "direction is what the author set; drawn_direction is the label in \
+    the flat pattern and DXF. They differ where the author's setting counts from the other face \
+    of the panel than the one the drawing shows. Bend by drawn_direction.";
 
 #[derive(Debug, Clone, Serialize)]
 struct BendSummaryDto {
@@ -264,7 +293,12 @@ struct BendSummaryDto {
     child: usize,
     angle_rad: f64,
     radius: f64,
+    /// The bend's own setting: for an authored part, what the author asked
+    /// for. Not the label to bend by — that is `drawn_direction`.
     direction: BendDirection,
+    /// The label in the flat pattern and DXF, relative to
+    /// `flat_pattern.drawn_from`.
+    drawn_direction: BendDirection,
     k_factor: f64,
     k_factor_source: Option<String>,
     /// `θ · (R + K · t)`.
@@ -313,7 +347,7 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
     // Merged-silhouette export fails loudly on disconnected flat patterns —
     // surface that as the result error rather than emitting a DXF the fab
     // would reject anyway.
-    let dxf = flat_pattern_to_dxf(&flat).map_err(|e| format!("dxf: {e}"))?;
+    let (dxf, fold_check) = checked_dxf_of_model(&model, &flat)?;
     // Check against the chain's shop profile when one is named, else generic.
     let shop_profile = match chain_shop(&chain)? {
         Some(cat) => cat.shop_profile_for(&model.material, model.thickness),
@@ -328,8 +362,8 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
             detail: v,
         })
         .collect();
-    let flat_dto = flat_pattern_to_dto(flat);
-    let summary = summarise_model(&model);
+    let summary = summarise_model(&model, &flat);
+    let flat_dto = flat_pattern_to_dto(flat, fold_check);
     Ok(SheetMetalEvalResult {
         mesh,
         flat_pattern: flat_dto,
@@ -338,6 +372,82 @@ fn build_result(chain_json: &str) -> Result<SheetMetalEvalResult, String> {
         violations,
         error: None,
     })
+}
+
+/// What came out of folding the finished DXF back up.
+#[derive(Debug, Clone, Serialize)]
+struct FoldCheckDto {
+    /// Largest distance between the folded DXF and the part (mm).
+    max_off_mm: f64,
+    /// How far off is still accepted (mm).
+    limit_mm: f64,
+}
+
+const HEM_REFUSED: &str = "hems can't be checked yet, so there is no flat pattern for this part: \
+    every flat is folded back up and compared, and vcad can't build a 180° fold";
+
+/// Write the DXF and fold it back up from its text; no DXF when it doesn't
+/// give `part`. See [`vcad_kernel_sheet::fold_check`].
+fn checked_dxf(
+    flat: &FlatPattern,
+    pose: DrawingPose,
+    part: &[[Point3; 3]],
+) -> Result<(String, FoldCheckDto), String> {
+    let dxf = flat_pattern_to_dxf(flat).map_err(|e| format!("dxf: {e}"))?;
+    let rows: Vec<BendRow> = flat
+        .creases
+        .iter()
+        .map(|c| BendRow {
+            angle: c.angle,
+            radius: c.radius,
+            k_factor: c.k_factor,
+        })
+        .collect();
+    let off = check_dxf_folds_onto_part(&dxf, &rows, flat.thickness, pose, part, FOLD_CHECK_TOL_MM)
+        .map_err(|why| format!("the flat pattern folded back up is not the part: {why}"))?;
+    let check = FoldCheckDto {
+        max_off_mm: off,
+        limit_mm: FOLD_CHECK_TOL_MM,
+    };
+    Ok((dxf, check))
+}
+
+/// The folded part as triangles: the panels and bends the STEP file's solid is
+/// joined from (`the_check_folds_onto_the_solid` compares the two).
+fn folded_triangles(model: &SheetMetalModel) -> Result<Vec<[Point3; 3]>, String> {
+    let (moved, mut triangles) = folded_pieces(model)?;
+    let mesh = tessellate_model(&moved);
+    let corner = |i: u32| {
+        let p = &mesh.positions[3 * i as usize..][..3];
+        Point3::new(p[0].into(), p[1].into(), p[2].into())
+    };
+    triangles.extend(
+        mesh.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| [corner(t[0]), corner(t[1]), corner(t[2])]),
+    );
+    Ok(triangles)
+}
+
+/// [`checked_dxf`] for an authored part.
+fn checked_dxf_of_model(
+    model: &SheetMetalModel,
+    flat: &FlatPattern,
+) -> Result<(String, FoldCheckDto), String> {
+    if model.bends.iter().any(|b| b.angle > MAX_BEND_ANGLE) {
+        return Err(HEM_REFUSED.into());
+    }
+    let part = folded_triangles(model)
+        .map_err(|e| format!("the part could not be folded to check its flat pattern: {e}"))?;
+    let root = &model.panels[model.root].frame_bent;
+    let pose = DrawingPose {
+        origin: root.origin,
+        x: root.x_dir,
+        y: root.y_dir,
+    };
+    checked_dxf(flat, pose, &part)
 }
 
 /// Result of [`check_sheet_metal`].
@@ -558,7 +668,9 @@ fn nested_dxf_impl(placements_json: &str) -> Result<Vec<String>, String> {
             build_model(&p.chain, &table).map_err(|e| format!("placement #{i}: {e}"))?;
         vcad_kernel_sheet::unfold(&mut model)
             .map_err(|e| format!("placement #{i} unfold: {e:?}"))?;
-        flats.push(FlatPattern::from_model(&model));
+        let flat = FlatPattern::from_model(&model);
+        checked_dxf_of_model(&model, &flat).map_err(|e| format!("placement #{i}: {e}"))?;
+        flats.push(flat);
     }
     let placements_ref: Vec<NestedPlacement<'_>> = placements
         .iter()
@@ -1029,7 +1141,7 @@ fn tessellate_model(model: &SheetMetalModel) -> MeshDto {
     }
 }
 
-fn flat_pattern_to_dto(flat: FlatPattern) -> FlatPatternDto {
+fn flat_pattern_to_dto(flat: FlatPattern, fold_check: FoldCheckDto) -> FlatPatternDto {
     let bbox = flat.bbox();
     let panel_outlines_2d = flat
         .panel_outlines_2d
@@ -1063,6 +1175,15 @@ fn flat_pattern_to_dto(flat: FlatPattern) -> FlatPatternDto {
         .iter()
         .map(|pl| pl.iter().map(|p| [p.x, p.y]).collect())
         .collect();
+    let has_bends = !flat.creases.is_empty();
+    let n = flat.drawn_from.normal;
+    let seen_from = format!(
+        "side of panel {} facing ({:.2}, {:.2}, {:.2})",
+        flat.drawn_from.panel,
+        n.x + 0.0,
+        n.y + 0.0,
+        n.z + 0.0
+    );
     let creases = flat
         .creases
         .iter()
@@ -1073,6 +1194,7 @@ fn flat_pattern_to_dto(flat: FlatPattern) -> FlatPatternDto {
             k_factor: c.k_factor,
             k_factor_source: c.k_factor_source.clone(),
             direction: c.direction,
+            seen_from: seen_from.clone(),
             bend_id: c.bend_id,
         })
         .collect();
@@ -1085,17 +1207,28 @@ fn flat_pattern_to_dto(flat: FlatPattern) -> FlatPatternDto {
         creases,
         area_mm2: flat.area_mm2,
         bbox: [bbox.0 .0, bbox.0 .1, bbox.1 .0, bbox.1 .1],
+        drawn_from: has_bends.then_some(DrawnFromDto {
+            panel: flat.drawn_from.panel,
+            normal: [
+                flat.drawn_from.normal.x,
+                flat.drawn_from.normal.y,
+                flat.drawn_from.normal.z,
+            ],
+            note: DRAWN_FROM_NOTE,
+        }),
+        fold_check: Some(fold_check),
     }
 }
 
-fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
+fn summarise_model(model: &SheetMetalModel, flat: &FlatPattern) -> ModelSummaryDto {
     // Material-driven; zero for an unspecified material so the
     // compensated angle equals the design angle.
     let springback_factor = model.springback_per_radian();
     let bends = model
         .bends
         .iter()
-        .map(|b| {
+        .zip(&flat.creases)
+        .map(|(b, c)| {
             let springback_rad = springback_factor * b.angle;
             BendSummaryDto {
                 parent: b.parent,
@@ -1103,6 +1236,7 @@ fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
                 angle_rad: b.angle,
                 radius: b.radius,
                 direction: b.direction,
+                drawn_direction: c.direction,
                 k_factor: b.k_factor,
                 k_factor_source: b.k_factor_source.clone(),
                 allowance_mm: bend_table::bend_allowance(
@@ -1116,7 +1250,13 @@ fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
             }
         })
         .collect();
+    let differs = model
+        .bends
+        .iter()
+        .zip(&flat.creases)
+        .any(|(b, c)| b.direction != c.direction);
     ModelSummaryDto {
+        direction_note: differs.then_some(DIRECTION_NOTE),
         thickness: model.thickness,
         material: model.material.clone(),
         panel_count: model.panels.len(),
@@ -1128,6 +1268,104 @@ fn summarise_model(model: &SheetMetalModel) -> ModelSummaryDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Up flange on the base, lip one panel further out: the author's setting
+    /// and the drawing's label differ on the first and agree on the second,
+    /// and the result says why.
+    #[test]
+    fn the_check_folds_onto_the_solid() {
+        // Every corner of the exported solid lies on the triangles the check
+        // uses, and the other way round, up to the solid's 0.02 mm lip.
+        let chain = r#"[
+            {"type":"BaseFlangePolygon","outline":[[0,0],[90,0],[90,9],[100,9],[100,60],[20,60],[0,30]],
+             "holes":[[[20,20],[20,30],[30,30],[30,20]]],"thickness":2.0,"material":"al-soft"},
+            {"type":"EdgeFlange","panelId":0,"edgeIndex":3,"length":40,"angle":1.5707963267948966,"radius":3,"direction":"Up"},
+            {"type":"EdgeFlange","panelId":1,"edgeIndex":2,"length":25,"angle":0.7,"radius":2,"direction":"Down"},
+            {"type":"EdgeFlange","panelId":0,"edgeIndex":0,"length":30,"angle":2.2,"radius":2,"direction":"Down"}
+        ]"#;
+        let ops: Vec<ChainOp> = serde_json::from_str(chain).unwrap();
+        let model = build_model(&ops, &BendTable::builtin()).unwrap();
+        let pieces = folded_triangles(&model).unwrap();
+        let mesh = crate::folded_sheet_solid(&model, 32).unwrap().to_mesh(128);
+        let solid: Vec<[Point3; 3]> = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                [t[0], t[1], t[2]].map(|i| {
+                    let p = &mesh.vertices[3 * i as usize..][..3];
+                    Point3::new(p[0].into(), p[1].into(), p[2].into())
+                })
+            })
+            .collect();
+        let far = |from: &[[Point3; 3]], to: &[[Point3; 3]]| {
+            from.iter()
+                .flatten()
+                .map(|p| {
+                    to.iter()
+                        .map(|t| point_triangle_distance(*p, t))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .fold(0.0, f64::max)
+        };
+        assert!(far(&solid, &pieces) < 0.04, "{}", far(&solid, &pieces));
+        // The other way the pieces have inner walls where they meet; only
+        // their corners are on the solid's surface, and those are all there are.
+        assert!(far(&pieces, &solid) < 0.04, "{}", far(&pieces, &solid));
+    }
+
+    fn point_triangle_distance(p: Point3, &[a, b, c]: &[Point3; 3]) -> f64 {
+        let n = (b - a).cross(c - a);
+        let inside = n.norm() > 1e-9
+            && [(a, b), (b, c), (c, a)]
+                .iter()
+                .all(|&(q, r)| (r - q).cross(p - q).dot(n) >= 0.0);
+        if inside {
+            return (p - a).dot(n).abs() / n.norm();
+        }
+        [(a, b), (b, c), (c, a)]
+            .iter()
+            .map(|&(q, r)| {
+                let d = r - q;
+                let s = ((p - q).dot(d) / d.dot(d).max(1e-18)).clamp(0.0, 1.0);
+                (p - (q + d * s)).norm()
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn drawn_direction_differs_from_the_setting_and_says_why() {
+        let f = |panel: usize, edge: usize, len: f64| {
+            format!(
+                r#"{{"type":"EdgeFlange","panelId":{panel},"edgeIndex":{edge},"length":{len},"angle":1.5707963267948966,"radius":2.0,"direction":"Up","manualK":0.44}}"#
+            )
+        };
+        let chain = format!(
+            r#"[{{"type":"BaseFlangeRect","width":60,"depth":40,"thickness":2,"material":"Al-soft"}},{},{}]"#,
+            f(0, 0, 30.0),
+            f(1, 2, 12.0)
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&evaluate_sheet_metal_chain(&chain)).unwrap();
+        assert!(v["error"].is_null(), "{}", v["error"]);
+        let bends = &v["model"]["bends"];
+        assert_eq!(bends[0]["direction"], "Up");
+        assert_eq!(bends[0]["drawn_direction"], "Down");
+        assert_eq!(bends[1]["direction"], "Up");
+        assert_eq!(bends[1]["drawn_direction"], "Up");
+        assert_eq!(v["model"]["direction_note"], DIRECTION_NOTE);
+        for i in 0..2 {
+            assert_eq!(
+                v["flat_pattern"]["creases"][i]["direction"],
+                bends[i]["drawn_direction"]
+            );
+        }
+        assert_eq!(v["flat_pattern"]["drawn_from"]["normal"][2], 1.0);
+        let dxf = v["dxf"].as_str().unwrap();
+        assert_eq!(dxf.matches("LINE\n8\nBEND_DOWN\n").count(), 1);
+        assert_eq!(dxf.matches("LINE\n8\nBEND_UP\n").count(), 1);
+    }
 
     #[test]
     fn round_trip_u_channel() {
@@ -1148,7 +1386,7 @@ mod tests {
         );
         let dxf = parsed["dxf"].as_str().unwrap();
         assert!(dxf.contains("0\nLAYER\n2\nCUT\n"));
-        assert!(dxf.contains("0\nLINE\n8\nBEND_UP"));
+        assert!(dxf.contains("0\nLINE\n8\nBEND_DOWN"));
         assert!(dxf.trim_end().ends_with("0\nEOF"));
         // 100x50 base with two 25 mm flanges is shop-ready.
         assert_eq!(
@@ -1459,8 +1697,31 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
     .map_err(|e| e.to_string())?;
 
     let flat = FlatPattern::from_model(&recovered.model);
+    // No author here: the bend's setting is the drawn label.
+    let mut summary = summarise_model(&recovered.model, &flat);
+    for b in &mut summary.bends {
+        b.direction = b.drawn_direction;
+    }
+    summary.direction_note = None;
     let flat_for_cost = flat.clone();
-    let dxf = flat_pattern_to_dxf(&flat).map_err(|e| format!("dxf: {e}"))?;
+    let corner = |i: u32| {
+        let p = &req.positions[3 * i as usize..][..3];
+        Point3::new(p[0], p[1], p[2])
+    };
+    let part: Vec<[Point3; 3]> = req
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| [corner(t[0]), corner(t[1]), corner(t[2])])
+        .collect();
+    let root = &recovered.model.panels[recovered.model.root].frame_flat;
+    let pose = DrawingPose {
+        origin: root.origin,
+        x: root.x_dir,
+        y: root.y_dir,
+    };
+    let (dxf, fold_check) = checked_dxf(&flat, pose, &part)?;
     let shop = match req.shop_profile.as_deref() {
         Some(id) if !id.is_empty() => shop_catalog(id)
             .map_err(|e| e.to_string())?
@@ -1477,8 +1738,8 @@ fn flatten_impl(request_json: &str) -> Result<FlattenResult, String> {
         })
         .collect();
     Ok(FlattenResult {
-        flat_pattern: flat_pattern_to_dto(flat),
-        model: summarise_model(&recovered.model),
+        flat_pattern: flat_pattern_to_dto(flat, fold_check),
+        model: summary,
         dxf,
         violations,
         thickness: recovered.thickness,

@@ -58,6 +58,8 @@ pub enum EdgeFlangeError {
         /// Inside bend radius that was queried (mm).
         radius: f64,
     },
+    /// Jogs came out as a U instead of a Z (see [`crate::jog`]).
+    JogRefused,
 }
 
 impl std::fmt::Display for EdgeFlangeError {
@@ -74,6 +76,10 @@ impl std::fmt::Display for EdgeFlangeError {
             ),
             EdgeFlangeError::NonPositive(name, v) => write!(f, "{name} must be > 0, got {v}"),
             EdgeFlangeError::AngleTooLarge(a) => write!(f, "angle must be in (0, π], got {a}"),
+            EdgeFlangeError::JogRefused => write!(
+                f,
+                "jogs are refused for now, they came out as a U instead of a Z. Use two edge flanges with the same direction: the planes end up riser length + 2 x inside radius + thickness apart"
+            ),
             EdgeFlangeError::NoKFactor {
                 material,
                 thickness,
@@ -101,7 +107,8 @@ pub struct EdgeFlangeParams {
     pub angle: f64,
     /// Inside bend radius (mm).
     pub radius: f64,
-    /// Direction the flange folds.
+    /// Direction the flange folds. `Up` on the base flange goes to -Z; see
+    /// [`BendDirection`].
     pub direction: BendDirection,
     /// Position mode (foundation tier supports `MaterialInside` only).
     pub position: FlangePosition,
@@ -315,29 +322,59 @@ mod tests {
     }
 
     #[test]
-    fn up_flange_at_90_lifts_above_parent() {
+    fn up_on_the_base_folds_to_minus_z_and_down_to_plus_z() {
         let mut m = base_flange_rect(100.0, 50.0, 1.0).unwrap();
         let table = default_table();
-        // Edge 0: (0,0)→(100,0); outward normal in 2D is (0, -1).
-        // After Up bend by π/2 about edge direction (+x), outward (0,-1,0)
-        // rotates to (0, 0, -1)? Let's check via the right-hand rule.
-        //
-        // Actually: rotating (0,-1,0) about +x by +π/2 (right-hand rule)
-        // gives (0, 0, -1). So Up = -Z. We just want to verify that the
-        // child does *not* lie in the parent plane (z=0).
+        // Edge 0: (0,0)→(100,0); outward is (0,-1,0). Turned by +π/2 about
+        // the edge direction (+x) it becomes (0,0,-1).
         let (child_id, _) = add_edge_flange(&mut m, &table, al_soft_params(0, 0)).unwrap();
         let child = &m.panels[child_id];
         // Tip of the flange in child-local: (50, 25).
         let tip = child.frame_bent.to_world(Point2::new(50.0, 25.0));
-        // Tip should be off the parent plane (z != 0).
         assert!(
-            tip.z.abs() > 1e-6,
-            "tip not lifted from parent plane: {tip:?}"
+            tip.y.abs() < 1e-9 && (tip.z + 25.0).abs() < 1e-9,
+            "Up should go to z = -25: {tip:?}"
         );
-        // Tip's distance from the hinge axis (x-axis) should equal the
-        // flange length (25), since the bend is 90°.
-        let dist_yz = (tip.y * tip.y + tip.z * tip.z).sqrt();
-        assert!((dist_yz - 25.0).abs() < 1e-9, "expected 25.0 got {dist_yz}");
+
+        let mut m = base_flange_rect(100.0, 50.0, 1.0).unwrap();
+        let mut down = al_soft_params(0, 0);
+        down.direction = BendDirection::Down;
+        let (child_id, _) = add_edge_flange(&mut m, &table, down).unwrap();
+        let tip = m.panels[child_id]
+            .frame_bent
+            .to_world(Point2::new(50.0, 25.0));
+        assert!(
+            tip.y.abs() < 1e-9 && (tip.z - 25.0).abs() < 1e-9,
+            "Down should go to z = 25: {tip:?}"
+        );
+    }
+
+    /// One flange out, the direction counts from the flange's own outside
+    /// face: twice the same way gives a Z, one of each a U.
+    #[test]
+    fn same_direction_twice_gives_a_z_and_mixed_a_u() {
+        use BendDirection::{Down, Up};
+        let table = default_table();
+        for (first, second, tip_y) in [
+            (Up, Up, -25.0),
+            (Down, Down, -25.0),
+            (Up, Down, 25.0),
+            (Down, Up, 25.0),
+        ] {
+            let mut m = base_flange_rect(100.0, 50.0, 1.0).unwrap();
+            let mut p = al_soft_params(0, 0);
+            p.direction = first;
+            let (riser, _) = add_edge_flange(&mut m, &table, p).unwrap();
+            let mut p = al_soft_params(riser, 2);
+            p.direction = second;
+            let (tail, _) = add_edge_flange(&mut m, &table, p).unwrap();
+            let tip = m.panels[tail].frame_bent.to_world(Point2::new(50.0, 25.0));
+            // The base lies at y > 0: y < 0 leads away from it (Z).
+            assert!(
+                (tip.y - tip_y).abs() < 1e-9,
+                "{first:?} then {second:?}: {tip:?}"
+            );
+        }
     }
 
     #[test]

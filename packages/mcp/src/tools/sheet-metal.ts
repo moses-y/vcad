@@ -135,7 +135,8 @@ export const sheetMetalCreateSchema = {
           direction: {
             type: "string" as const,
             enum: ["Up", "Down"],
-            description: "Fold direction. Default Up.",
+            description:
+              "Fold direction, counted from the parent panel's own outside face. On the base flange `Up` folds to -Z and `Down` to +Z (the names mislead). On a flange: the same direction twice gives a Z, one of each a U. Default Up.",
           },
           panel_id: {
             type: "number" as const,
@@ -152,7 +153,7 @@ export const sheetMetalCreateSchema = {
     jogs: {
       type: "array" as const,
       description:
-        "Optional jogs (Z-shaped offsets) applied after all flanges and hems. Two 90° bends in series.",
+        "Refused with an error for now: a jog came out as a U instead of a Z. For a Z, use two flanges with the same direction, the second with `panel_id` of the first and `edge_index` 2. The planes end up riser length + 2 x inside radius + thickness apart.",
       items: {
         type: "object" as const,
         properties: {
@@ -162,7 +163,8 @@ export const sheetMetalCreateSchema = {
           },
           offset: {
             type: "number" as const,
-            description: "Vertical offset (mm) between parent and tail planes.",
+            description:
+              "Distance between the two planes (mm).",
           },
           length: {
             type: "number" as const,
@@ -176,7 +178,8 @@ export const sheetMetalCreateSchema = {
           direction: {
             type: "string" as const,
             enum: ["Up", "Down"],
-            description: "Direction of the first fold. Default Up.",
+            description:
+              "Direction of the first fold; on the base flange `Up` folds to -Z. Default Up.",
           },
           panel_id: {
             type: "number" as const,
@@ -189,7 +192,7 @@ export const sheetMetalCreateSchema = {
     hems: {
       type: "array" as const,
       description:
-        "Optional hems (180° folds) applied after all flanges. Use for edge stiffening / burr removal.",
+        "Refused with an error for now: a hem (180° fold) can't be folded as a solid yet, so its flat pattern can't be checked.",
       items: {
         type: "object" as const,
         properties: {
@@ -216,7 +219,8 @@ export const sheetMetalCreateSchema = {
           direction: {
             type: "string" as const,
             enum: ["Up", "Down"],
-            description: "Fold direction. Default Up.",
+            description:
+              "Fold direction, counted like a flange's: on the base flange `Up` folds to -Z. Default Up.",
           },
           panel_id: {
             type: "number" as const,
@@ -724,7 +728,7 @@ export const toolDefs: ToolDef[] = [
     name: "sheet_metal_create",
     pack: "sheet_metal",
     description:
-      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges, hems, and jogs. Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations.",
+      "Create a sheet-metal part: a rectangular or polygon base flange plus an ordered chain of edge flanges (hems and jogs are refused for now). Supports `shop_profile` (e.g. \"sendcutsend\") to resolve bend radii/K-factors from the fab's published catalog, `bend_relief` to cut relief notches at bend ends, and `engravings` (text labels via a built-in single-stroke font, or raw polylines) surface-marked on the base flange — no material removal, exempt from min-feature DFM, emitted on the DXF ENGRAVE layer. Returns a `document_id` (usable with sheet_metal_unfold/check, inspect_cad, export_cad, open_in_app), the panel/bend model summary, flat bbox + area, and DFM violations. In `model.bends`, `direction` is what the author set and `drawn_direction` is the label in the flat pattern and DXF (Up = toward you as drawn); the shop bends by `drawn_direction`.",
     inputSchema: sheetMetalCreateSchema,
     handler: (a, c) => sheetMetalCreate(a, c.engine),
     behavior: behavior({ writesDoc: true, geometry: true, mount: true }),
@@ -733,7 +737,7 @@ export const toolDefs: ToolDef[] = [
     name: "sheet_metal_unfold",
     pack: "sheet_metal",
     description:
-      "Return the flat pattern (panel outlines, holes, creases, engravings, area, bbox) for a sheet-metal session document, plus a fab-ready merged single-silhouette DXF (millimetres): one closed exterior polyline + holes on CUT, DASHED bend centerlines on BEND_UP/BEND_DOWN, surface markings as open polylines on ENGRAVE. DXF carries no bend angles (entered in the fab's UI); for zero data entry export the folded body as STEP via export_cad instead.",
+      "Return the flat pattern (panel outlines, holes, creases, engravings, area, bbox) for a sheet-metal session document, plus a fab-ready merged single-silhouette DXF (millimetres): one closed exterior polyline + holes on CUT, DASHED bend centerlines on BEND_UP/BEND_DOWN, surface markings as open polylines on ENGRAVE. BEND_UP folds toward you as drawn, BEND_DOWN away; `flat_pattern.drawn_from` names the face you are looking at. DXF carries no bend angles (entered in the fab's UI); for zero data entry export the folded body as STEP via export_cad instead.",
     inputSchema: sheetMetalUnfoldSchema,
     handler: (a, c) => sheetMetalUnfold(a, c.engine),
     behavior: behavior({ geometry: true, mount: true }),

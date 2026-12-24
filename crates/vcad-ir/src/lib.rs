@@ -1475,7 +1475,8 @@ pub enum CsgOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts-rs", ts(optional))]
         radius: Option<f64>,
-        /// Bend direction (`Up` rises out of the outside face).
+        /// Bend direction. `Up` on the base flange folds to -Z; see
+        /// [`SheetMetalDirection`].
         direction: SheetMetalDirection,
         /// Optional K-factor override (skips bend-table lookup).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1484,9 +1485,9 @@ pub enum CsgOp {
     },
 
     #[tool(hidden)]
-    /// Sheet-metal jog — a Z-shaped offset produced by two equal-and-
-    /// opposite 90° bends. The tail panel ends up parallel to the parent
-    /// but `offset` mm above (or below, depending on `direction`).
+    /// Sheet-metal jog — meant as a Z-shaped offset made by two 90° bends.
+    /// Refused with an error for now: it came out as a U. Use two edge flanges
+    /// with the same direction.
     SheetMetalJog {
         /// Parent node (must produce a sheet-metal model).
         #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
@@ -1495,7 +1496,7 @@ pub enum CsgOp {
         panel_id: usize,
         /// Edge index in that panel's outline.
         edge_index: usize,
-        /// Vertical offset (mm) between parent and tail planes.
+        /// Distance between the parent and tail planes (mm).
         offset: f64,
         /// Tail panel length (mm).
         length: f64,
@@ -1511,7 +1512,10 @@ pub enum CsgOp {
     #[tool(hidden)]
     /// Sheet-metal hem — a 180° fold at the edge of a flange, used to
     /// stiffen and to remove sharp edges. Geometrically a half-turn bend
-    /// producing a short back-flange that lies parallel to the parent.
+    /// producing a short back-flange that lies parallel to the parent. The
+    /// preview draws the back-flange inside the parent's sheet, and STEP
+    /// export of the folded part refuses it. A flat pattern is refused too,
+    /// because a hem can't be folded back up and checked yet.
     SheetMetalHem {
         /// Parent node (must produce a sheet-metal model).
         #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
@@ -1529,7 +1533,8 @@ pub enum CsgOp {
         /// Closed hems (effectively zero); required for Open.
         #[serde(default)]
         gap: f64,
-        /// Fold direction (`Up` folds toward the outside face).
+        /// Fold direction, counted like a flange's: `Up` on the base flange
+        /// folds to -Z.
         direction: SheetMetalDirection,
     },
 
@@ -1767,16 +1772,29 @@ pub enum SheetMetalHemKind {
     Open,
 }
 
-/// Direction tag for sheet-metal flanges. Wire-compatible with
+/// Which way a bend folds, counted from the parent panel's own outside face:
+/// `Up` folds away from that face, `Down` towards it.
+///
+/// - On the base flange the outside face is +Z, so **`Up` folds to -Z and
+///   `Down` to +Z**. The names mislead; earlier versions documented the
+///   opposite. The geometry has not changed.
+/// - On a flange it counts from that flange's own outside face, which changes
+///   sides at every level: `Up` then `Up` (or `Down` then `Down`) gives a Z,
+///   `Up` then `Down` (or `Down` then `Up`) a U.
+///
+/// The label in a flat pattern (`BEND_UP` = towards you as drawn) is separate
+/// from this direction.
+///
+/// Wire-compatible with
 /// `vcad_kernel_sheet::BendDirection` — kept local to `vcad-ir` so the IR
 /// crate stays light on kernel deps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts-rs", ts(export, export_to = "bindings/"))]
 pub enum SheetMetalDirection {
-    /// Child rises out of the parent's outside face.
+    /// Away from the parent's outside face (-Z on the base flange).
     Up,
-    /// Child descends out of the parent's inside face.
+    /// Towards the parent's outside face (+Z on the base flange).
     Down,
 }
 
