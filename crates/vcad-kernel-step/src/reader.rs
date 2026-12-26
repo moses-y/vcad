@@ -13,7 +13,7 @@ use crate::entities::{
 };
 use crate::error::StepError;
 use crate::outline::{runs_the_standard_way, Outline};
-use stepperoni::{Parser, StepFile, StepValue};
+use stepperoni::StepFile;
 
 use vcad_kernel_geom::{Curve3d, GeometryStore, SurfaceKind};
 use vcad_kernel_primitives::BRepSolid;
@@ -194,6 +194,9 @@ pub struct SolidImportReport {
     /// Flat faces whose outlines cross, also with their arcs cut as finely as
     /// the reader goes. They can't be meshed, so the solid is open there.
     pub crossed_faces: usize,
+    /// Closed hollows inside the solid (`BREP_WITH_VOIDS`) that were left
+    /// out: the imported solid is filled there, so its volume is too large.
+    pub hollows_left_out: usize,
 }
 
 impl SolidImportReport {
@@ -236,6 +239,12 @@ impl StepImportReport {
                 lines.push(format!(
                     "solid #{}: the outlines of {} flat face(s) cross each other, the imported surface is open there",
                     s.solid_id, s.crossed_faces
+                ));
+            }
+            if s.hollows_left_out > 0 {
+                lines.push(format!(
+                    "solid #{}: {} closed hollow(s) inside it were left out, the imported solid is filled there: its volume and weight are too large",
+                    s.solid_id, s.hollows_left_out
                 ));
             }
             if s.skipped_faces.is_empty() {
@@ -398,7 +407,7 @@ pub fn read_step_from_buffer(data: &[u8]) -> Result<Vec<BRepSolid>, StepError> {
 /// Read STEP file from a byte buffer, reporting skipped faces and other
 /// degradations alongside the solids.
 pub fn read_step_from_buffer_with_report(data: &[u8]) -> Result<ReadResult, StepError> {
-    let step_file = Parser::parse(data)?;
+    let step_file = crate::units::parse(data)?;
     let mut reader = StepReader::new(&step_file);
     reader.read_all_solids()
 }
@@ -414,7 +423,7 @@ pub fn read_step_with_progress(
     let data = std::fs::read(path)?;
     progress.check()?;
     progress.set_stage(StepStage::Parsing, 0, 0);
-    let step_file = Parser::parse(&data)?;
+    let step_file = crate::units::parse(&data)?;
     progress.check()?;
     let mut reader = StepReader::new(&step_file);
     reader.progress = Some(progress);
@@ -576,65 +585,6 @@ fn parse_body(file: &StepFile, id: u64) -> Result<StepSolid, StepError> {
     parse_manifold_solid_brep(file, id)
 }
 
-/// Millimetres per length unit declared in the file's `LENGTH_UNIT` complex
-/// entity: an `SI_UNIT` with an optional prefix, or a `CONVERSION_BASED_UNIT`
-/// named inch/foot. Returns 1.0 (millimetres) when no length unit is declared.
-pub(crate) fn length_unit_mm(file: &StepFile) -> f64 {
-    let mut ids: Vec<u64> = file
-        .entities
-        .values()
-        .filter(|e| {
-            e.type_name == "LENGTH_UNIT"
-                || e.args.iter().any(
-                    |a| matches!(a, StepValue::Typed { type_name, .. } if type_name == "LENGTH_UNIT"),
-                )
-        })
-        .map(|e| e.id)
-        .collect();
-    ids.sort_unstable();
-    for id in ids {
-        let Some(e) = file.get(id) else { continue };
-        let parts: Vec<(&str, &[StepValue])> =
-            std::iter::once((e.type_name.as_str(), e.args.as_slice()))
-                .chain(e.args.iter().filter_map(|a| match a {
-                    StepValue::Typed { type_name, args } => {
-                        Some((type_name.as_str(), args.as_slice()))
-                    }
-                    _ => None,
-                }))
-                .collect();
-        for (type_name, args) in &parts {
-            match *type_name {
-                "SI_UNIT" => {
-                    let prefix = args
-                        .first()
-                        .and_then(|v| v.as_enum())
-                        .map(|p| p.trim_matches('.'));
-                    return match prefix {
-                        None => 1000.0,
-                        Some("MILLI") => 1.0,
-                        Some("CENTI") => 10.0,
-                        Some("DECI") => 100.0,
-                        Some("MICRO") => 1e-3,
-                        Some("KILO") => 1e6,
-                        Some(_) => 1.0,
-                    };
-                }
-                "CONVERSION_BASED_UNIT" => {
-                    let name = args.first().and_then(|v| v.as_string()).unwrap_or("");
-                    match name.to_ascii_uppercase().as_str() {
-                        "INCH" | "IN" => return 25.4,
-                        "FOOT" | "FT" => return 304.8,
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    1.0
-}
-
 /// Context for reading STEP files and building B-rep solids.
 pub(crate) struct StepReader<'a> {
     pub(crate) file: &'a StepFile,
@@ -671,7 +621,7 @@ impl<'a> StepReader<'a> {
             surface_map: HashMap::default(),
             subdivided_edges: HashMap::default(),
             finer: HashMap::default(),
-            length_scale: length_unit_mm(file),
+            length_scale: crate::units::length_unit_mm(file),
             progress: None,
         }
     }
@@ -934,8 +884,9 @@ impl<'a> StepReader<'a> {
         if !step_solid.void_shell_ids.is_empty() {
             // Only the outer shell is imported: internal cavities are not
             // visible, but the imported solid is filled where they were.
+            solid_report.hollows_left_out = step_solid.void_shell_ids.len();
             solid_report.notes.push(format!(
-                "BREP_WITH_VOIDS: {} internal void shell(s) not imported; volume excludes the cavities",
+                "BREP_WITH_VOIDS: {} internal void shell(s) not imported; the solid is filled there",
                 step_solid.void_shell_ids.len()
             ));
         }
@@ -1525,6 +1476,7 @@ impl<'a> StepReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stepperoni::Parser;
 
     /// One face of a cube rewritten to walk its edges the same way as its
     /// neighbours do (every ORIENTED_EDGE flag flipped, loop reversed): each
@@ -1919,6 +1871,13 @@ END-ISO-10303-21;
                 .any(|n| n.contains("BREP_WITH_VOIDS: 1 internal void")),
             "{notes:?}"
         );
+        // The importers show the summary, not the notes.
+        assert_eq!(result.report.solids[0].hollows_left_out, 1);
+        let summary = result.report.summary().expect("a warning");
+        assert!(summary.contains("1 closed hollow"), "{summary}");
+        assert!(summary.contains("volume and weight"), "{summary}");
+        let solid = read_step_from_buffer_with_report(BOX_STEP.as_bytes()).unwrap();
+        assert_eq!(solid.report.summary(), None);
     }
 
     #[test]
