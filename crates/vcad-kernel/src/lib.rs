@@ -695,6 +695,18 @@ impl Solid {
         Ok((result, event))
     }
 
+    /// A loss caused by `self op other`, with the two shapes that met. An
+    /// operand that was triangles before is not what caused anything here, so
+    /// then the shapes stay out.
+    fn boolean_loss(&self, other: &Solid, op: BooleanOp, kind: LossKind) -> DegradeEvent {
+        let exact = |s: &Solid| s.fidelity() == SolidFidelity::Analytic;
+        let mut event = DegradeEvent::new(Self::op_name(op), kind);
+        if exact(self) && exact(other) {
+            event.between = Some((provenance::describe(self), provenance::describe(other)));
+        }
+        event
+    }
+
     /// Name for the op, used in provenance events.
     fn op_name(op: BooleanOp) -> &'static str {
         match op {
@@ -806,7 +818,7 @@ impl Solid {
                 let kind = provenance::failed_boolean_kind(op == BooleanOp::Union, &e);
                 let mut provenance = self.provenance.clone();
                 provenance.extend(other.provenance.iter().cloned());
-                provenance.push(DegradeEvent::new(Self::op_name(op), kind));
+                provenance.push(self.boolean_loss(other, op, kind));
                 match op {
                     BooleanOp::Union => {
                         let segments = resolve_segments(self.segments.max(other.segments));
@@ -882,18 +894,16 @@ impl Solid {
                 // perfectly valid-looking B-rep that is actually triangle
                 // soup. Record it here, at the point of loss.
                 if let Some(reason) = report.reason {
-                    provenance.push(DegradeEvent::new(
-                        Self::op_name(op),
+                    provenance.push(self.boolean_loss(
+                        other,
+                        op,
                         LossKind::BooleanFallback(reason),
                     ));
                 }
                 // The other invisible case: an analytic-looking result the
                 // missed-cut probe proved wrong, with nothing to replace it.
                 if report.missed_cut {
-                    provenance.push(DegradeEvent::new(
-                        Self::op_name(op),
-                        LossKind::BooleanMissedCut,
-                    ));
+                    provenance.push(self.boolean_loss(other, op, LossKind::BooleanMissedCut));
                 }
                 Ok(Solid {
                     names,
@@ -2666,6 +2676,14 @@ impl Solid {
     pub fn same_shape(&self, other: &Solid) -> bool {
         let (a, b) = (self.to_mesh(self.segments), other.to_mesh(other.segments));
         vcad_kernel_booleans::same_shape(&a, &b)
+    }
+
+    /// [`Solid::same_shape`] for an `other` made of triangles. Its round faces
+    /// are as coarse as they were when it was cut, so here
+    /// the volumes may be 0.1 % apart and the surfaces 0.1 mm.
+    pub fn same_shape_as_mesh(&self, other: &Solid) -> bool {
+        let (a, b) = (self.to_mesh(self.segments), other.to_mesh(other.segments));
+        vcad_kernel_booleans::same_shape_as_mesh(&a, &b)
     }
 
     /// Every representation loss in this solid's construction history,
